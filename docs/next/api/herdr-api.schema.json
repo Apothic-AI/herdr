@@ -75,7 +75,9 @@
             "working",
             "blocked",
             "done",
-            "unknown"
+            "unknown",
+            "stalled",
+            "dead"
           ],
           "type": "string"
         },
@@ -829,6 +831,15 @@
                 }
               ]
             },
+            "stalled_seconds": {
+              "description": "Quiet seconds the liveness snapshot attributes to a `stalled` status, when it published evidence.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "state_labels": {
               "additionalProperties": {
                 "type": "string"
@@ -1378,7 +1389,9 @@
             "working",
             "blocked",
             "done",
-            "unknown"
+            "unknown",
+            "stalled",
+            "dead"
           ],
           "type": "string"
         },
@@ -6384,7 +6397,9 @@
             "working",
             "blocked",
             "done",
-            "unknown"
+            "unknown",
+            "stalled",
+            "dead"
           ],
           "type": "string"
         },
@@ -6665,6 +6680,15 @@
             "screen_detection_skipped": {
               "type": "boolean"
             },
+            "stalled_seconds": {
+              "description": "Quiet seconds the liveness snapshot attributes to a `stalled` status, when it published evidence.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "state_change_seq": {
               "default": 0,
               "format": "uint64",
@@ -6823,7 +6847,9 @@
             "working",
             "blocked",
             "done",
-            "unknown"
+            "unknown",
+            "stalled",
+            "dead"
           ],
           "type": "string"
         },
@@ -7986,6 +8012,15 @@
                 {
                   "type": "null"
                 }
+              ]
+            },
+            "stalled_seconds": {
+              "description": "Quiet seconds the liveness snapshot attributes to a `stalled` status, when it published evidence.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
               ]
             },
             "state_labels": {

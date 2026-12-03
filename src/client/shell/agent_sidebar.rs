@@ -389,8 +389,9 @@ fn sidebar_status_text(status: crate::api::schema::AgentStatus) -> &'static str 
     use crate::api::schema::AgentStatus;
     match status {
         AgentStatus::Blocked => "blocked",
+        AgentStatus::Stalled => "stalled",
         AgentStatus::Done => "done",
         AgentStatus::Working => "working",
-        AgentStatus::Idle | AgentStatus::Unknown => "idle",
+        AgentStatus::Idle | AgentStatus::Unknown | AgentStatus::Dead => "idle",
     }
 }

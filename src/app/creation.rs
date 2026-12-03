@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use super::{
-    api_helpers::{pane_agent_status, tab_attention_priority},
+    api_helpers::{pane_agent_status, pane_agent_status_with_liveness, tab_attention_priority},
     App, Mode,
 };
 use crate::api::schema::{EventData, EventEnvelope, EventKind};
@@ -337,6 +337,9 @@ impl App {
                 .focused_pane_id()
                 .is_some_and(|focused| focused == pane_id);
         let presentation = terminal.effective_presentation();
+        let verdict = self.lane_liveness_verdict(ws_idx, pane_id);
+        let (agent_status, stalled_seconds) =
+            pane_agent_status_with_liveness(terminal.state, pane.seen, verdict);
         Some(crate::api::schema::PaneInfo {
             pane_id: self.public_pane_id(ws_idx, pane_id)?,
             terminal_id: terminal.id.to_string(),
@@ -356,13 +359,31 @@ impl App {
             terminal_title: terminal.terminal_title.clone(),
             terminal_title_stripped: terminal.terminal_title_stripped(),
             display_agent: presentation.display_agent,
-            agent_status: pane_agent_status(terminal.state, pane.seen),
+            agent_status,
             state_labels: presentation.state_labels,
             tokens: terminal.metadata_tokens.values(),
             agent_session: terminal_agent_session_info(terminal),
             scroll: None,
             revision: terminal.revision,
+            stalled_seconds,
         })
+    }
+
+    /// Fresh liveness verdict for a pane, from the Behold daemon's published
+    /// snapshot. `None` means the screen-derived status stands: the daemon is
+    /// not running, the file is stale, the pane has no entry, or the entry says
+    /// something other than `stuck`/`dead`.
+    ///
+    /// This only reads the snapshot. herdr deliberately has no second liveness
+    /// derivation (see the design contract in `crate::liveness`).
+    pub(super) fn lane_liveness_verdict(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+    ) -> Option<crate::liveness::LaneVerdict> {
+        let lane_key = self.public_workspace_id(ws_idx);
+        let public_pane_id = self.public_pane_id(ws_idx, pane_id)?;
+        self.state.liveness.verdict_for(&lane_key, &public_pane_id)
     }
 
     pub(super) fn lookup_runtime(
@@ -436,4 +457,168 @@ fn terminal_agent_session_info(
             kind: session.session_ref.kind,
             value: session.session_ref.value.clone(),
         })
+}
+
+#[cfg(test)]
+mod liveness_status_tests {
+    use super::*;
+    use crate::api::schema::AgentStatus;
+    use crate::detect::{Agent, AgentState};
+
+    /// One workspace whose only pane runs pi and whose screen chrome says
+    /// `working` — the exact shape of the w89 stall that motivated the
+    /// snapshot consumer.
+    fn app_with_working_pi_pane() -> (App, crate::layout::PaneId) {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = vec![Workspace::test_new("lane")];
+        app.state.ensure_test_terminals();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .expect("test pane")
+            .attached_terminal_id
+            .clone();
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .expect("test terminal")
+            .set_detected_state(Some(Agent::Pi), AgentState::Working);
+        (app, pane_id)
+    }
+
+    fn rfc3339_seconds_ago(seconds: i64) -> String {
+        let at = time::OffsetDateTime::now_utc() - time::Duration::seconds(seconds);
+        at.format(&time::format_description::well_known::Rfc3339)
+            .expect("test timestamp formats")
+    }
+
+    fn snapshot_json(lane: &str, pane: &str, state: &str, observed_seconds_ago: i64) -> String {
+        let observed = rfc3339_seconds_ago(observed_seconds_ago);
+        let mut lanes = serde_json::Map::new();
+        lanes.insert(
+            lane.to_string(),
+            serde_json::json!({
+                "state": state,
+                "observedAt": observed,
+                "evidence": {
+                    "pane": pane,
+                    "pid": 36217,
+                    "pidAlive": true,
+                    "sessionAgeSeconds": 7200,
+                    "worktreeAgeSeconds": 7210
+                }
+            }),
+        );
+        serde_json::json!({
+            "schemaVersion": 1,
+            "observedAt": observed,
+            "source": "behold-daemon",
+            "lanes": lanes
+        })
+        .to_string()
+    }
+
+    fn install_snapshot(app: &mut App, json: &str) {
+        app.state.liveness = crate::liveness::LivenessCache::pinned(
+            json,
+            crate::liveness::DEFAULT_MAX_AGE,
+            std::time::Duration::ZERO,
+        );
+    }
+
+    fn lane_and_pane(app: &App, pane_id: crate::layout::PaneId) -> (String, String) {
+        (
+            app.public_workspace_id(0),
+            app.public_pane_id(0, pane_id).expect("public pane id"),
+        )
+    }
+
+    fn pane_status(app: &App, pane_id: crate::layout::PaneId) -> (AgentStatus, Option<u64>) {
+        let pane = app.pane_metadata(0, pane_id).expect("pane metadata");
+        (pane.agent_status, pane.stalled_seconds)
+    }
+
+    #[test]
+    fn fresh_stuck_snapshot_reports_stalled_over_working_chrome() {
+        let (mut app, pane_id) = app_with_working_pi_pane();
+        let (lane, pane) = lane_and_pane(&app, pane_id);
+        install_snapshot(&mut app, &snapshot_json(&lane, &pane, "stuck", 5));
+
+        assert_eq!(
+            pane_status(&app, pane_id),
+            (AgentStatus::Stalled, Some(7200)),
+            "a visible spinner must not win over a fresh stuck verdict"
+        );
+        let agent = app.agent_info(0, pane_id).expect("agent info");
+        assert_eq!(agent.agent_status, AgentStatus::Stalled);
+        assert_eq!(agent.stalled_seconds, Some(7200));
+    }
+
+    #[test]
+    fn fresh_working_snapshot_leaves_working_with_no_stall_flag() {
+        let (mut app, pane_id) = app_with_working_pi_pane();
+        let (lane, pane) = lane_and_pane(&app, pane_id);
+        install_snapshot(&mut app, &snapshot_json(&lane, &pane, "working", 5));
+
+        assert_eq!(pane_status(&app, pane_id), (AgentStatus::Working, None));
+        let agent = app.agent_info(0, pane_id).expect("agent info");
+        assert_eq!(agent.agent_status, AgentStatus::Working);
+        assert_eq!(agent.stalled_seconds, None);
+    }
+
+    #[test]
+    fn no_snapshot_at_all_keeps_todays_screen_derived_status() {
+        let (mut app, pane_id) = app_with_working_pi_pane();
+        app.state.liveness = crate::liveness::LivenessCache::new(
+            Some(
+                std::env::temp_dir()
+                    .join(format!("herdr-liveness-absent-{}.json", std::process::id())),
+            ),
+            crate::liveness::DEFAULT_MAX_AGE,
+        );
+
+        assert_eq!(
+            pane_status(&app, pane_id),
+            (AgentStatus::Working, None),
+            "a machine where the daemon never ran must behave exactly as before"
+        );
+    }
+
+    #[test]
+    fn stale_snapshot_falls_back_instead_of_freezing_on_the_old_verdict() {
+        let (mut app, pane_id) = app_with_working_pi_pane();
+        let (lane, pane) = lane_and_pane(&app, pane_id);
+        install_snapshot(&mut app, &snapshot_json(&lane, &pane, "stuck", 600));
+
+        assert_eq!(
+            pane_status(&app, pane_id),
+            (AgentStatus::Working, None),
+            "a stale verdict is not authoritative"
+        );
+    }
+
+    #[test]
+    fn fresh_dead_snapshot_reports_the_lane_as_not_running() {
+        let (mut app, pane_id) = app_with_working_pi_pane();
+        let (lane, pane) = lane_and_pane(&app, pane_id);
+        install_snapshot(&mut app, &snapshot_json(&lane, &pane, "dead", 5));
+
+        assert_eq!(pane_status(&app, pane_id), (AgentStatus::Dead, None));
+    }
+
+    #[test]
+    fn unknown_state_keeps_the_screen_verdict() {
+        let (mut app, pane_id) = app_with_working_pi_pane();
+        let (lane, pane) = lane_and_pane(&app, pane_id);
+        install_snapshot(&mut app, &snapshot_json(&lane, &pane, "unknown", 5));
+
+        assert_eq!(pane_status(&app, pane_id), (AgentStatus::Working, None));
+    }
 }

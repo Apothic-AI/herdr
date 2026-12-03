@@ -885,6 +885,10 @@ pub struct AppState {
     pub(crate) host_cell_size: crate::kitty_graphics::HostCellSize,
     /// Set when a persisted session snapshot would change.
     pub session_dirty: bool,
+    /// Consumer view of the Behold liveness snapshot. herdr reads this file; it
+    /// never derives liveness itself, and an absent or stale file leaves the
+    /// screen-derived status untouched.
+    pub(crate) liveness: crate::liveness::LivenessCache,
     /// Terminal runtimes that should be shut down by the app/runtime layer
     /// after state has detached their terminal metadata.
     pub(crate) terminal_runtime_shutdowns: Vec<crate::terminal::TerminalId>,

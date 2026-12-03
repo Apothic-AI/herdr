@@ -242,6 +242,11 @@ pub enum PaneAgentState {
     Unknown,
 }
 
+/// Agent status as reported to consumers.
+///
+/// `Stalled` and `Dead` are the two additive states fed by the Behold liveness
+/// snapshot (`~/.local/state/behold/liveness.json`). They are only reported
+/// while that snapshot is fresh; without it nothing here changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentStatus {
@@ -250,6 +255,11 @@ pub enum AgentStatus {
     Blocked,
     Done,
     Unknown,
+    /// The liveness snapshot says the lane is alive but quiet past its stall
+    /// threshold. Screen chrome (a spinner) does not override this.
+    Stalled,
+    /// The liveness snapshot says the lane's foreground process is gone.
+    Dead,
 }
 
 pub(crate) fn default_true() -> bool {

@@ -403,6 +403,7 @@ impl App {
             cwd: pane.cwd,
             foreground_cwd: pane.foreground_cwd,
             revision: pane.revision,
+            stalled_seconds: pane.stalled_seconds,
         })
     }
 

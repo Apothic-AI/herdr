@@ -93,6 +93,7 @@ pub(super) fn detect_state_from_api(
     }
 }
 
+/// Screen-derived agent status, unchanged by liveness.
 pub(super) fn pane_agent_status(
     state: crate::detect::AgentState,
     seen: bool,
@@ -103,6 +104,27 @@ pub(super) fn pane_agent_status(
         (crate::detect::AgentState::Working, _) => crate::api::schema::AgentStatus::Working,
         (crate::detect::AgentState::Blocked, _) => crate::api::schema::AgentStatus::Blocked,
         (crate::detect::AgentState::Unknown, _) => crate::api::schema::AgentStatus::Unknown,
+    }
+}
+
+/// Screen-derived agent status with a fresh liveness verdict applied on top.
+///
+/// A verdict wins over the screen in both directions and for every screen state:
+/// the fallback fills gaps, it does not veto a session-derived stall. The
+/// returned age is the daemon's quiet-time bound, exposed so callers can apply
+/// their own threshold; it is `None` when the daemon published no evidence and
+/// whenever no verdict applies.
+pub(super) fn pane_agent_status_with_liveness(
+    state: crate::detect::AgentState,
+    seen: bool,
+    verdict: Option<crate::liveness::LaneVerdict>,
+) -> (crate::api::schema::AgentStatus, Option<u64>) {
+    match verdict {
+        Some(crate::liveness::LaneVerdict::Stalled { seconds }) => {
+            (crate::api::schema::AgentStatus::Stalled, seconds)
+        }
+        Some(crate::liveness::LaneVerdict::Dead) => (crate::api::schema::AgentStatus::Dead, None),
+        None => (pane_agent_status(state, seen), None),
     }
 }
 

@@ -19,6 +19,8 @@ const STATUSES: &[Choice<AgentStatus>] = &[
     Choice::new("blocked", AgentStatus::Blocked),
     Choice::new("done", AgentStatus::Done),
     Choice::new("unknown", AgentStatus::Unknown),
+    Choice::new("stalled", AgentStatus::Stalled),
+    Choice::new("dead", AgentStatus::Dead),
 ];
 const EXPLAIN_FORMATS: &[Choice<bool>] = &[Choice::new("text", false), Choice::new("json", true)];
 

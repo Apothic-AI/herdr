@@ -187,12 +187,14 @@ fn status_icon(
             AgentStatus::Working | AgentStatus::Blocked | AgentStatus::Done,
         ) => "●",
         (StatusIndicatorStyle::Dots, AgentStatus::Idle) => "○",
-        (StatusIndicatorStyle::Dots, AgentStatus::Unknown) => "·",
+        (StatusIndicatorStyle::Dots, AgentStatus::Stalled) => "◌",
+        (StatusIndicatorStyle::Dots, AgentStatus::Dead | AgentStatus::Unknown) => "·",
         (StatusIndicatorStyle::Symbols, AgentStatus::Blocked) => "×",
         (StatusIndicatorStyle::Symbols, AgentStatus::Working) => "◐",
+        (StatusIndicatorStyle::Symbols, AgentStatus::Stalled) => "◌",
         (StatusIndicatorStyle::Symbols, AgentStatus::Done) => "✓",
         (StatusIndicatorStyle::Symbols, AgentStatus::Idle) => "○",
-        (StatusIndicatorStyle::Symbols, AgentStatus::Unknown) => "·",
+        (StatusIndicatorStyle::Symbols, AgentStatus::Dead | AgentStatus::Unknown) => "·",
     }
 }
 
@@ -203,11 +205,12 @@ fn status_dot(status: crate::api::schema::AgentStatus) -> &'static str {
 fn status_priority(status: crate::api::schema::AgentStatus) -> u8 {
     use crate::api::schema::AgentStatus;
     match status {
-        AgentStatus::Blocked => 4,
+        AgentStatus::Blocked => 5,
+        AgentStatus::Stalled => 4,
         AgentStatus::Done => 3,
         AgentStatus::Working => 2,
         AgentStatus::Idle => 1,
-        AgentStatus::Unknown => 0,
+        AgentStatus::Dead | AgentStatus::Unknown => 0,
     }
 }
 
@@ -216,8 +219,10 @@ fn status_text(status: crate::api::schema::AgentStatus) -> &'static str {
     match status {
         AgentStatus::Working => "working",
         AgentStatus::Blocked => "blocked",
+        AgentStatus::Stalled => "stalled",
         AgentStatus::Done => "done",
         AgentStatus::Idle => "idle",
+        AgentStatus::Dead => "dead",
         AgentStatus::Unknown => "unknown",
     }
 }
@@ -230,9 +235,10 @@ fn status_color(
     match status {
         AgentStatus::Working => palette.yellow,
         AgentStatus::Blocked => palette.red,
+        AgentStatus::Stalled => palette.peach,
         AgentStatus::Done => palette.teal,
         AgentStatus::Idle => palette.green,
-        AgentStatus::Unknown => palette.overlay0,
+        AgentStatus::Dead | AgentStatus::Unknown => palette.overlay0,
     }
 }
 
