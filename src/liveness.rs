@@ -264,6 +264,7 @@ impl LivenessCache {
     }
 
     /// Cache pinned to already-parsed content (tests and injection points).
+    #[cfg(test)]
     pub fn pinned(json: &str, max_age: Duration, refresh_interval: Duration) -> Self {
         Self {
             path: None,

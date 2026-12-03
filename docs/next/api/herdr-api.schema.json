@@ -70,6 +70,7 @@
           "type": "string"
         },
         "AgentStatus": {
+          "description": "Agent status as reported to consumers.\n\n`Stalled` and `Dead` are the two additive states fed by the Behold liveness\nsnapshot (`~/.local/state/behold/liveness.json`). They are only reported\nwhile that snapshot is fresh; without it nothing here changes.",
           "enum": [
             "idle",
             "working",
@@ -1384,6 +1385,7 @@
           "type": "object"
         },
         "AgentStatus": {
+          "description": "Agent status as reported to consumers.\n\n`Stalled` and `Dead` are the two additive states fed by the Behold liveness\nsnapshot (`~/.local/state/behold/liveness.json`). They are only reported\nwhile that snapshot is fresh; without it nothing here changes.",
           "enum": [
             "idle",
             "working",
@@ -6392,6 +6394,7 @@
     "subscription_event": {
       "$defs": {
         "AgentStatus": {
+          "description": "Agent status as reported to consumers.\n\n`Stalled` and `Dead` are the two additive states fed by the Behold liveness\nsnapshot (`~/.local/state/behold/liveness.json`). They are only reported\nwhile that snapshot is fresh; without it nothing here changes.",
           "enum": [
             "idle",
             "working",
@@ -6842,6 +6845,7 @@
           "type": "string"
         },
         "AgentStatus": {
+          "description": "Agent status as reported to consumers.\n\n`Stalled` and `Dead` are the two additive states fed by the Behold liveness\nsnapshot (`~/.local/state/behold/liveness.json`). They are only reported\nwhile that snapshot is fresh; without it nothing here changes.",
           "enum": [
             "idle",
             "working",

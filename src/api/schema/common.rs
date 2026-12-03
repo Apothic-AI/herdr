@@ -255,10 +255,10 @@ pub enum AgentStatus {
     Blocked,
     Done,
     Unknown,
-    /// The liveness snapshot says the lane is alive but quiet past its stall
-    /// threshold. Screen chrome (a spinner) does not override this.
+    // Fed by the Behold liveness snapshot; screen chrome does not override
+    // either. No per-variant docs: schemars would stop emitting a plain string
+    // enum and every consumer's strict parser would see a oneOf instead.
     Stalled,
-    /// The liveness snapshot says the lane's foreground process is gone.
     Dead,
 }
 

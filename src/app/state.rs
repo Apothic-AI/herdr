@@ -1123,6 +1123,7 @@ impl AppState {
             host_terminal_theme: TerminalTheme::default(),
             host_cell_size: crate::kitty_graphics::HostCellSize::default(),
             session_dirty: false,
+            liveness: crate::liveness::LivenessCache::default(),
             terminal_runtime_shutdowns: Vec::new(),
         }
     }
