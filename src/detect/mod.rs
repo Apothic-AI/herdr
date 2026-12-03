@@ -250,6 +250,50 @@ pub fn identify_agent_in_job(job: &crate::platform::ForegroundJob) -> Option<(Ag
     identify_agent_process_in_job(job).map(|(agent, name, _)| (agent, name))
 }
 
+/// A process that holds a pane's input path on behalf of a hibernated lane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneKeeper {
+    /// The process holding the pane.
+    pub pid: u32,
+    /// The lane named by the keeper's own `--lane` argument, when present.
+    pub lane: Option<String>,
+}
+
+/// Identify a rez keeper holding the pane.
+///
+/// rez parks an idle lane by replacing its agent with `rez keeper --lane
+/// <lane>`. The keeper is the pane's foreground process and queues whatever is
+/// typed into it, so its presence is a fact about who owns the input path, not
+/// an agent status: a pane with a keeper has no agent running in it.
+///
+/// Only the exact `rez keeper` command counts. A pane whose foreground merely
+/// mentions `rez` (a shell running `rez status`, a log tail) is not a holder.
+pub fn keeper_in_job(job: &crate::platform::ForegroundJob) -> Option<PaneKeeper> {
+    job.processes.iter().find_map(|process| {
+        let argv = process.argv.as_deref()?;
+        let program = argv
+            .first()
+            .map(String::as_str)
+            .filter(|arg| !arg.is_empty())
+            .or(process.argv0.as_deref())
+            .unwrap_or(process.name.as_str());
+        if path_basename(program) != "rez" || argv.get(1).map(String::as_str) != Some("keeper") {
+            return None;
+        }
+        let lane = argv
+            .iter()
+            .position(|arg| arg == "--lane")
+            .and_then(|index| argv.get(index + 1))
+            .map(|lane| lane.trim())
+            .filter(|lane| !lane.is_empty())
+            .map(str::to_string);
+        Some(PaneKeeper {
+            pid: process.pid,
+            lane,
+        })
+    })
+}
+
 /// Like [`identify_agent_in_job`], plus the pid of the process that matched.
 pub fn identify_agent_process_in_job(
     job: &crate::platform::ForegroundJob,
@@ -968,6 +1012,85 @@ mod tests {
             argv: Some(argv.iter().map(|arg| (*arg).to_string()).collect()),
             cmdline: Some(argv.join(" ")),
         }
+    }
+
+    #[test]
+    fn keeper_in_job_recognizes_rez_keeper_and_its_lane() {
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 42,
+            processes: vec![foreground_process(
+                42,
+                "rez",
+                &[
+                    "/home/u/.local/bin/rez",
+                    "keeper",
+                    "--lane",
+                    "synomone-leader",
+                ],
+            )],
+        };
+
+        assert_eq!(
+            keeper_in_job(&job),
+            Some(PaneKeeper {
+                pid: 42,
+                lane: Some("synomone-leader".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn keeper_in_job_finds_a_keeper_that_does_not_lead_the_job() {
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 7,
+            processes: vec![
+                foreground_process(7, "bash", &["bash"]),
+                foreground_process(8, "rez", &["rez", "keeper", "--lane", "alpha"]),
+            ],
+        };
+
+        assert_eq!(
+            keeper_in_job(&job),
+            Some(PaneKeeper {
+                pid: 8,
+                lane: Some("alpha".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn keeper_in_job_requires_the_keeper_command_and_keeps_a_missing_lane_missing() {
+        let status = crate::platform::ForegroundJob {
+            process_group_id: 42,
+            processes: vec![foreground_process(42, "rez", &["rez", "status"])],
+        };
+        assert_eq!(keeper_in_job(&status), None);
+
+        let no_lane = crate::platform::ForegroundJob {
+            process_group_id: 42,
+            processes: vec![foreground_process(42, "rez", &["rez", "keeper"])],
+        };
+        assert_eq!(
+            keeper_in_job(&no_lane),
+            Some(PaneKeeper {
+                pid: 42,
+                lane: None,
+            })
+        );
+    }
+
+    #[test]
+    fn keeper_in_job_does_not_mistake_an_agent_for_a_holder() {
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 42,
+            processes: vec![foreground_process(
+                42,
+                "pi",
+                &["pi", "--session", "/tmp/session.jsonl"],
+            )],
+        };
+
+        assert_eq!(keeper_in_job(&job), None);
     }
 
     #[cfg(unix)]

@@ -6,7 +6,9 @@ use crate::cli::pane::bindings as binding;
 use crate::cli::projection::{Field, Input};
 
 use super::agents::AgentSessionInfo;
-use super::common::{AgentStatus, PaneAgentState, ReadFormat, ReadSource, SplitDirection};
+use super::common::{
+    AgentStatus, PaneAgentState, PaneHeldInfo, ReadFormat, ReadSource, SplitDirection,
+};
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
@@ -545,6 +547,12 @@ pub struct PaneInfo {
     /// Quiet seconds the liveness snapshot attributes to a `stalled` status, when it published evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stalled_seconds: Option<u64>,
+    /// Set when a process other than an agent holds the pane's input path (a
+    /// `rez keeper` for a hibernated lane). `agent_status` is `unknown` in that
+    /// case; a consumer that ignores this field still sees a pane that is not
+    /// idle, and one that reads it learns who holds the pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<PaneHeldInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

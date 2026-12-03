@@ -760,6 +760,32 @@
           ],
           "type": "string"
         },
+        "PaneHeldInfo": {
+          "description": "The process holding a pane's input path when it is not an agent.\n\nA `rez keeper` holds a hibernated lane's pane: it owns the keyboard queue,\nso work cannot be delivered to that pane even though a stale agent record\nmay still name the lane. `holder` names the holder kind (`rez-keeper`);\n`lane` and `pid` are present when the holder's own command line says which\nlane it holds and which process is doing the holding.\n\nThis is additive: when no holder is known the field is absent, and\n`agent_status` keeps the value it had. When a holder is known,\n`agent_status` is the existing `unknown` — a consumer that never reads\n`held` still stops treating the pane as idle.",
+          "properties": {
+            "holder": {
+              "type": "string"
+            },
+            "lane": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "holder"
+          ],
+          "type": "object"
+        },
         "PaneInfo": {
           "properties": {
             "agent": {
@@ -801,6 +827,17 @@
                 "string",
                 "null"
               ]
+            },
+            "held": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/event/$defs/PaneHeldInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Set when a process other than an agent holds the pane's input path (a\n`rez keeper` for a hibernated lane). `agent_status` is `unknown` in that\ncase; a consumer that ignores this field still sees a pane that is not\nidle, and one that reads it learns who holds the pane."
             },
             "label": {
               "type": [
@@ -6660,6 +6697,17 @@
                 "null"
               ]
             },
+            "held": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/PaneHeldInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Same as [`super::panes::PaneInfo::held`]: the process holding the pane's\ninput path, when it is not this agent. Absent for an agent that owns the\npane, so a strict consumer sees exactly the shape it saw before."
+            },
             "interactive_ready": {
               "type": "boolean"
             },
@@ -7946,6 +7994,32 @@
           ],
           "type": "object"
         },
+        "PaneHeldInfo": {
+          "description": "The process holding a pane's input path when it is not an agent.\n\nA `rez keeper` holds a hibernated lane's pane: it owns the keyboard queue,\nso work cannot be delivered to that pane even though a stale agent record\nmay still name the lane. `holder` names the holder kind (`rez-keeper`);\n`lane` and `pid` are present when the holder's own command line says which\nlane it holds and which process is doing the holding.\n\nThis is additive: when no holder is known the field is absent, and\n`agent_status` keeps the value it had. When a holder is known,\n`agent_status` is the existing `unknown` — a consumer that never reads\n`held` still stops treating the pane as idle.",
+          "properties": {
+            "holder": {
+              "type": "string"
+            },
+            "lane": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "holder"
+          ],
+          "type": "object"
+        },
         "PaneInfo": {
           "properties": {
             "agent": {
@@ -7987,6 +8061,17 @@
                 "string",
                 "null"
               ]
+            },
+            "held": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/PaneHeldInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Set when a process other than an agent holds the pane's input path (a\n`rez keeper` for a hibernated lane). `agent_status` is `unknown` in that\ncase; a consumer that ignores this field still sees a pane that is not\nidle, and one that reads it learns who holds the pane."
             },
             "label": {
               "type": [

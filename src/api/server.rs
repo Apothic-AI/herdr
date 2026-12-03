@@ -1158,7 +1158,29 @@ mod tests {
             scroll: None,
             revision: 0,
             stalled_seconds: None,
+            held: None,
         }
+    }
+
+    #[test]
+    fn pane_info_omits_held_unless_a_holder_is_known() {
+        let plain = pane_info("w1:p1", crate::api::schema::AgentStatus::Unknown);
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(
+            json.get("held").is_none(),
+            "a pane with no holder must serialise exactly as it did before the field existed"
+        );
+
+        let mut holding = plain;
+        holding.held = Some(crate::api::schema::PaneHeldInfo {
+            holder: "rez-keeper".into(),
+            lane: Some("alpha".into()),
+            pid: Some(42),
+        });
+        let json = serde_json::to_value(&holding).unwrap();
+        assert_eq!(json["held"]["holder"], "rez-keeper");
+        assert_eq!(json["held"]["lane"], "alpha");
+        assert_eq!(json["held"]["pid"], 42);
     }
 
     fn spawn_pane_get_responder(

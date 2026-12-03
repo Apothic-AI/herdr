@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::common::{AgentStatus, ReadFormat, ReadSource};
+use super::common::{AgentStatus, PaneHeldInfo, ReadFormat, ReadSource};
 use crate::cli::agent::bindings;
 use crate::cli::projection::{cli_params, Field};
 
@@ -252,6 +252,11 @@ pub struct AgentInfo {
     /// Quiet seconds the liveness snapshot attributes to a `stalled` status, when it published evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stalled_seconds: Option<u64>,
+    /// Same as [`super::panes::PaneInfo::held`]: the process holding the pane's
+    /// input path, when it is not this agent. Absent for an agent that owns the
+    /// pane, so a strict consumer sees exactly the shape it saw before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<PaneHeldInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

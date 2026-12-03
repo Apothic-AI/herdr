@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 
 use super::{
-    api_helpers::{pane_agent_status, pane_agent_status_with_liveness, tab_attention_priority},
+    api_helpers::{
+        pane_agent_status, pane_agent_status_reporting, pane_agent_status_with_liveness,
+        tab_attention_priority,
+    },
     App, Mode,
 };
 use crate::api::schema::{EventData, EventEnvelope, EventKind};
@@ -338,8 +341,11 @@ impl App {
                 .is_some_and(|focused| focused == pane_id);
         let presentation = terminal.effective_presentation();
         let verdict = self.lane_liveness_verdict(ws_idx, pane_id);
+        let held = self.pane_held_by_keeper(terminal);
         let (agent_status, stalled_seconds) =
             pane_agent_status_with_liveness(terminal.state, pane.seen, verdict);
+        let (agent_status, stalled_seconds) =
+            pane_agent_status_reporting(agent_status, stalled_seconds, held.is_some());
         Some(crate::api::schema::PaneInfo {
             pane_id: self.public_pane_id(ws_idx, pane_id)?,
             terminal_id: terminal.id.to_string(),
@@ -366,6 +372,29 @@ impl App {
             scroll: None,
             revision: terminal.revision,
             stalled_seconds,
+            held,
+        })
+    }
+
+    /// The process holding the pane's input path, when it is not the agent the
+    /// pane's record names.
+    ///
+    /// A hibernated lane's pane keeps its last agent record — the keeper holds
+    /// the pane, not the agent — so the record alone would report the lane as
+    /// idle and invite work that the keeper cannot accept. The foreground
+    /// process is the pane's own answer to "who owns input here?", and it is
+    /// the same fact the delivery path uses when it refuses the prompt.
+    fn pane_held_by_keeper(
+        &self,
+        terminal: &crate::terminal::TerminalState,
+    ) -> Option<crate::api::schema::PaneHeldInfo> {
+        let runtime = self.terminal_runtimes.get(&terminal.id)?;
+        let job = crate::detect::foreground_job(runtime.child_pid()?)?;
+        let keeper = crate::detect::keeper_in_job(&job)?;
+        Some(crate::api::schema::PaneHeldInfo {
+            holder: "rez-keeper".to_string(),
+            lane: keeper.lane,
+            pid: Some(keeper.pid),
         })
     }
 

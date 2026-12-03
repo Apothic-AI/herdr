@@ -128,6 +128,24 @@ pub(super) fn pane_agent_status_with_liveness(
     }
 }
 
+/// A pane whose input path is held by something that is not its agent has no
+/// agent status to report: every screen- or liveness-derived verdict describes
+/// an agent that is not there. `unknown` is the existing vocabulary's value for
+/// "no usable agent status", so a consumer that has never heard of the holder
+/// still stops treating the pane as idle; the additive `held` field says who
+/// holds it. Stalled seconds are dropped with the status they qualified.
+pub(super) fn pane_agent_status_reporting(
+    status: crate::api::schema::AgentStatus,
+    stalled_seconds: Option<u64>,
+    held: bool,
+) -> (crate::api::schema::AgentStatus, Option<u64>) {
+    if held {
+        (crate::api::schema::AgentStatus::Unknown, None)
+    } else {
+        (status, stalled_seconds)
+    }
+}
+
 pub(super) fn read_terminal_snapshot(
     terminal: &crate::terminal::TerminalRuntime,
     source: crate::api::schema::ReadSource,
@@ -334,5 +352,28 @@ mod metadata_token_tests {
             .map(|index| (format!("key{index}"), Some("value".into())))
             .collect();
         assert!(normalize_metadata_tokens(too_many).is_err());
+    }
+}
+
+#[cfg(test)]
+mod held_status_tests {
+    use super::pane_agent_status_reporting;
+    use crate::api::schema::AgentStatus;
+
+    #[test]
+    fn a_held_pane_reports_unknown_and_drops_stalled_seconds() {
+        assert_eq!(
+            pane_agent_status_reporting(AgentStatus::Idle, None, true),
+            (AgentStatus::Unknown, None)
+        );
+        assert_eq!(
+            pane_agent_status_reporting(AgentStatus::Stalled, Some(7_200), true),
+            (AgentStatus::Unknown, None)
+        );
+        assert_eq!(
+            pane_agent_status_reporting(AgentStatus::Idle, None, false),
+            (AgentStatus::Idle, None),
+            "a pane with no holder keeps the status it derived"
+        );
     }
 }

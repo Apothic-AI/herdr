@@ -242,6 +242,27 @@ pub enum PaneAgentState {
     Unknown,
 }
 
+/// The process holding a pane's input path when it is not an agent.
+///
+/// A `rez keeper` holds a hibernated lane's pane: it owns the keyboard queue,
+/// so work cannot be delivered to that pane even though a stale agent record
+/// may still name the lane. `holder` names the holder kind (`rez-keeper`);
+/// `lane` and `pid` are present when the holder's own command line says which
+/// lane it holds and which process is doing the holding.
+///
+/// This is additive: when no holder is known the field is absent, and
+/// `agent_status` keeps the value it had. When a holder is known,
+/// `agent_status` is the existing `unknown` — a consumer that never reads
+/// `held` still stops treating the pane as idle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneHeldInfo {
+    pub holder: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+
 /// Agent status as reported to consumers.
 ///
 /// `Stalled` and `Dead` are the two additive states fed by the Behold liveness

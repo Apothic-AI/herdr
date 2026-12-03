@@ -201,6 +201,7 @@ fn pane_scroll_result(
             }),
             revision: 0,
             stalled_seconds: None,
+            held: None,
         },
     }
 }

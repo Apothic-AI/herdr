@@ -238,6 +238,7 @@ fn reply_to_probe(request: ApiRequestMessage) {
                 scroll: None,
                 revision: 0,
                 stalled_seconds: None,
+                held: None,
             },
         },
         Method::PaneRead(_) => ResponseResult::PaneRead {

@@ -715,6 +715,7 @@ mod tests {
             scroll,
             revision: 0,
             stalled_seconds: None,
+            held: None,
         }
     }
 

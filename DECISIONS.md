@@ -14,6 +14,35 @@ append an entry after landing a change. A few lines per entry, not an essay.
 
 ## Entries
 
+## 2026-12-03 — a keeper-held pane is not reported as an idle agent (swarm-mknm)
+
+- **Problem:** a hibernated lane's pane keeps its persisted agent session and its last status
+  (idle), because the pane outlives the agent: rez's keeper holds it. `herdr agent get w1E:p1`
+  reported `agent_status: idle` while `pane process-info` showed only
+  `rez keeper --lane synomone-leader`. The status disagreed with the delivery path
+  (`agent prompt` answered `agent_not_ready`), so a leader read "idle" and tried to give work to
+  a pane whose input a keeper queues.
+- **Change:** `detect::keeper_in_job` recognises an exact `rez keeper --lane <lane>` foreground
+  process and returns its pid and lane. `pane_metadata` reads the pane's foreground job; when a
+  keeper holds the pane, the reported status becomes the existing `unknown` (and any
+  `stalled_seconds` is dropped) and an additive `held: {holder, lane, pid}` appears on
+  `PaneInfo` and `AgentInfo`. No status variant was added.
+- **Why this approach:** the foreground process is ground truth for "who owns input here?", and it
+  is the same fact the delivery path uses to refuse the prompt; the persisted agent record cannot
+  answer it. Rejected: a new `AgentStatus` variant (every strict consumer would have to learn it,
+  while `unknown` already means "no usable agent status"); clearing the agent record (that changes
+  target identity and is delivery-adjacent); a display-only change (the leader reads the API via
+  `agent get`, so a TUI-only fix would not have reached them).
+- **Tested:** unit tests cover the classifier (`rez keeper --lane`, a non-leading keeper,
+  `rez status` rejected, a missing lane kept missing, an agent ignored), the status rule
+  (Idle/Stalled become `unknown`, stalled seconds dropped, only when held), and the absent-field
+  shape (`pane_info_omits_held_unless_a_holder_is_known`); the API schema artifact is regenerated.
+  Isolated e2e with the dev binary: a pane whose reported resume is `rez keeper --lane probe-e2e`
+  reports `status=unknown held={"holder":"rez-keeper","lane":"probe-e2e","pid":…}`; the same
+  fixture with `sleep 60` reports `status=unknown held=null`.
+- **If reverted:** a keeper-held lane reports idle again, and a leader's first attempt is wasted on
+  a pane the keeper owns.
+
 ## 2026-12-03 — a hibernated lane is not started on restore (swarm-zlcz)
 
 - **Problem:** session restore planned an agent resume for every pane carrying a persisted agent
