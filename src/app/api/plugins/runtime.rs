@@ -31,12 +31,12 @@ impl App {
         let args = command.iter().skip(1).cloned().collect::<Vec<_>>();
         let context_json = serde_json::to_string(context)
             .map_err(|err| ("invalid_plugin_context", err.to_string()))?;
-        super::env::ensure_plugin_user_dirs(plugin)
+        super::env::ensure_plugin_user_dirs(self.roots(), plugin)
             .map_err(|err| ("plugin_user_dir_create_failed", err.to_string()))?;
         let log_id = format!("plugin-log-{}", self.state.next_plugin_command_log_id);
         self.state.next_plugin_command_log_id += 1;
         let started_unix_ms = current_unix_ms();
-        let mut env = super::env::plugin_path_env(plugin);
+        let mut env = super::env::plugin_path_env(self.roots(), plugin);
         env.extend([
             (
                 crate::api::SOCKET_PATH_ENV_VAR.to_string(),
@@ -116,8 +116,11 @@ impl App {
             error: None,
         };
         let event_tx = self.event_tx.clone();
-        let installation_lease =
-            crate::plugin_installations::command_lease(&self.plugin_installation_leases, plugin);
+        let installation_lease = crate::plugin_installations::command_lease(
+            self.roots(),
+            &self.plugin_installation_leases,
+            plugin,
+        );
         let spawned = crate::thread_spawn::spawn_named("herdr-plugin-command", move || {
             // The worker may outlive App during normal server teardown.
             let _installation_lease = installation_lease;
@@ -162,7 +165,7 @@ impl App {
         if self.policy.persist_plugin_registry && !self.plugin_installation_cleanup_allowed {
             tracing::warn!("plugin cleanup skipped: some installations could not be pinned");
         } else if self.policy.persist_plugin_registry {
-            if let Err(err) = crate::plugin_installations::cleanup() {
+            if let Err(err) = crate::plugin_installations::cleanup(self.roots()) {
                 tracing::warn!(%err, "plugin cleanup deferred");
             }
         }

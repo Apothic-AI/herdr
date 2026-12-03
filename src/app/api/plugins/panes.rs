@@ -257,10 +257,10 @@ impl App {
         crate::platform::set_default_plugin_pane_pwd(&mut env, cwd);
         let context_json = serde_json::to_string(&context)
             .map_err(|err| ("invalid_plugin_context".to_string(), err.to_string()))?;
-        super::env::ensure_plugin_user_dirs(plugin)
+        super::env::ensure_plugin_user_dirs(self.roots(), plugin)
             .map_err(|err| ("plugin_user_dir_create_failed".to_string(), err.to_string()))?;
         env.retain(|(key, _)| !plugin_pane_protected_env_key(key));
-        env.extend(super::env::plugin_path_env(plugin));
+        env.extend(super::env::plugin_path_env(self.roots(), plugin));
         env.push((
             crate::api::SOCKET_PATH_ENV_VAR.to_string(),
             crate::api::socket_path().display().to_string(),

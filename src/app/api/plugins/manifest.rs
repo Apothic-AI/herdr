@@ -272,6 +272,7 @@ fn normalize_manifest_startup(
 }
 
 pub(super) fn normalize_plugin_source(
+    roots: &crate::config::ConfigRoots,
     plugin: &InstalledPluginInfo,
     source: PluginSourceInfo,
 ) -> Result<PluginSourceInfo, (&'static str, String)> {
@@ -290,9 +291,10 @@ pub(super) fn normalize_plugin_source(
     let plugin_root = std::path::PathBuf::from(&plugin.plugin_root)
         .canonicalize()
         .map_err(|err| ("invalid_plugin_source", err.to_string()))?;
-    let legacy = crate::plugin_paths::managed_checkout_path(&plugin.plugin_id).canonicalize();
+    let legacy =
+        crate::plugin_paths::managed_checkout_path(roots, &plugin.plugin_id).canonicalize();
     let installations =
-        crate::plugin_paths::managed_installations_dir(&plugin.plugin_id).canonicalize();
+        crate::plugin_paths::managed_installations_dir(roots, &plugin.plugin_id).canonicalize();
     let is_installation = installations.as_ref().is_ok_and(|root| {
         managed_path
             .file_name()

@@ -1,32 +1,37 @@
 use std::path::{Path, PathBuf};
 
+use crate::config::ConfigRoots;
+
 const PLUGIN_CONFIG_PATH_COMPONENT_MAX_CHARS: usize = 120;
 
-pub(crate) fn managed_plugins_dir() -> PathBuf {
-    crate::config::config_dir().join("plugins")
+pub(crate) fn managed_plugins_dir(roots: &ConfigRoots) -> PathBuf {
+    roots.config().join("plugins")
 }
 
-pub(crate) fn managed_checkout_path(plugin_id: &str) -> PathBuf {
-    managed_plugins_dir()
+pub(crate) fn managed_checkout_path(roots: &ConfigRoots, plugin_id: &str) -> PathBuf {
+    managed_plugins_dir(roots)
         .join("github")
         .join(crate::api::schema::plugin_managed_path_component(plugin_id))
 }
 
-pub(crate) fn managed_checkout_lock_path(plugin_id: &str) -> PathBuf {
-    managed_plugins_dir().join(".locks").join(format!(
+pub(crate) fn managed_checkout_lock_path(roots: &ConfigRoots, plugin_id: &str) -> PathBuf {
+    managed_plugins_dir(roots).join(".locks").join(format!(
         ".{}.lock",
         crate::api::schema::plugin_managed_path_component(plugin_id)
     ))
 }
 
-pub(crate) fn managed_installations_dir(plugin_id: &str) -> PathBuf {
-    managed_plugins_dir()
+pub(crate) fn managed_installations_dir(roots: &ConfigRoots, plugin_id: &str) -> PathBuf {
+    managed_plugins_dir(roots)
         .join("github-installations")
         .join(crate::api::schema::plugin_managed_path_component(plugin_id))
 }
 
-pub(crate) fn create_managed_installation(plugin_id: &str) -> std::io::Result<PathBuf> {
-    let parent = managed_installations_dir(plugin_id);
+pub(crate) fn create_managed_installation(
+    roots: &ConfigRoots,
+    plugin_id: &str,
+) -> std::io::Result<PathBuf> {
+    let parent = managed_installations_dir(roots, plugin_id);
     std::fs::create_dir_all(&parent)?;
     for generation in 0u64.. {
         let path = parent.join(format!("{}-{generation}", std::process::id()));
@@ -41,30 +46,31 @@ pub(crate) fn create_managed_installation(plugin_id: &str) -> std::io::Result<Pa
     ))
 }
 
-pub(crate) fn plugin_config_dir(plugin_id: &str) -> PathBuf {
-    managed_plugins_dir()
+pub(crate) fn plugin_config_dir(roots: &ConfigRoots, plugin_id: &str) -> PathBuf {
+    managed_plugins_dir(roots)
         .join("config")
         .join(plugin_config_path_component(plugin_id))
 }
 
-pub(crate) fn plugin_state_dir(plugin_id: &str) -> PathBuf {
-    crate::config::state_dir()
+pub(crate) fn plugin_state_dir(roots: &ConfigRoots, plugin_id: &str) -> PathBuf {
+    roots
+        .state()
         .join("plugins")
         .join(plugin_config_path_component(plugin_id))
 }
 
-pub(crate) fn ensure_plugin_user_dirs(plugin_id: &str) -> std::io::Result<()> {
-    ensure_plugin_config_dir(plugin_id)?;
-    std::fs::create_dir_all(plugin_state_dir(plugin_id))?;
+pub(crate) fn ensure_plugin_user_dirs(roots: &ConfigRoots, plugin_id: &str) -> std::io::Result<()> {
+    ensure_plugin_config_dir(roots, plugin_id)?;
+    std::fs::create_dir_all(plugin_state_dir(roots, plugin_id))?;
     Ok(())
 }
 
-fn ensure_plugin_config_dir(plugin_id: &str) -> std::io::Result<()> {
-    let config_dir = plugin_config_dir(plugin_id);
+fn ensure_plugin_config_dir(roots: &ConfigRoots, plugin_id: &str) -> std::io::Result<()> {
+    let config_dir = plugin_config_dir(roots, plugin_id);
     if config_dir.exists() {
         return std::fs::create_dir_all(config_dir);
     }
-    if let Some(legacy_dir) = legacy_plugin_config_dirs(plugin_id)
+    if let Some(legacy_dir) = legacy_plugin_config_dirs(roots, plugin_id)
         .into_iter()
         .find(|path| path.is_dir())
     {
@@ -74,8 +80,8 @@ fn ensure_plugin_config_dir(plugin_id: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(config_dir)
 }
 
-fn legacy_plugin_config_dirs(plugin_id: &str) -> Vec<PathBuf> {
-    let plugins_dir = managed_plugins_dir();
+fn legacy_plugin_config_dirs(roots: &ConfigRoots, plugin_id: &str) -> Vec<PathBuf> {
+    let plugins_dir = managed_plugins_dir(roots);
     let old_unhashed = (!matches!(
         plugin_id,
         "config" | "github" | "github-installations" | ".locks"
@@ -144,7 +150,6 @@ mod tests {
 
     #[test]
     fn installations_never_reuse_or_move_existing_files() {
-        let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let base = std::env::temp_dir().join(format!(
             "herdr-installations-{}-{}",
             std::process::id(),
@@ -153,20 +158,19 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let previous = std::env::var_os("XDG_CONFIG_HOME");
-        std::env::set_var("XDG_CONFIG_HOME", &base);
+        let roots = ConfigRoots::under(&base);
         let id = format!("example.generations-{}", std::process::id());
-        let first = create_managed_installation(&id).unwrap();
+        let first = create_managed_installation(&roots, &id).unwrap();
         std::fs::write(first.join("keep"), "original").unwrap();
-        let second = create_managed_installation(&id).unwrap();
+        let second = create_managed_installation(&roots, &id).unwrap();
         assert_ne!(first, second);
         assert_eq!(
             std::fs::read_to_string(first.join("keep")).unwrap(),
             "original"
         );
-        ensure_plugin_config_dir("github-installations").unwrap();
+        ensure_plugin_config_dir(&roots, "github-installations").unwrap();
         assert!(
-            std::fs::read_dir(plugin_config_dir("github-installations"))
+            std::fs::read_dir(plugin_config_dir(&roots, "github-installations"))
                 .unwrap()
                 .next()
                 .is_none(),
@@ -174,11 +178,7 @@ mod tests {
         );
         std::fs::remove_dir_all(&first).unwrap();
         std::fs::remove_dir_all(&second).unwrap();
-        std::fs::remove_dir(managed_installations_dir(&id)).unwrap();
-        match previous {
-            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
+        std::fs::remove_dir(managed_installations_dir(&roots, &id)).unwrap();
         std::fs::remove_dir_all(base).unwrap();
     }
 

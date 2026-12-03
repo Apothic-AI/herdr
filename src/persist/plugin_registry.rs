@@ -4,22 +4,24 @@ use std::path::{Path, PathBuf};
 use tracing::warn;
 
 use crate::api::schema::InstalledPluginInfo;
+use crate::config::ConfigRoots;
 
 pub const MANIFEST_UNAVAILABLE_WARNING_PREFIX: &str = "manifest unavailable: ";
 const REGISTRY_LOCK_FILE: &str = ".plugins.lock";
 
-fn registry_path() -> PathBuf {
-    crate::config::config_dir().join("plugins.json")
+fn registry_path(roots: &ConfigRoots) -> PathBuf {
+    roots.config().join("plugins.json")
 }
 
-fn registry_lock_path() -> PathBuf {
-    crate::config::config_dir().join(REGISTRY_LOCK_FILE)
+fn registry_lock_path(roots: &ConfigRoots) -> PathBuf {
+    roots.config().join(REGISTRY_LOCK_FILE)
 }
 
 pub(crate) fn with_registry_lock<T>(
+    roots: &ConfigRoots,
     operation: impl FnOnce() -> std::io::Result<T>,
 ) -> std::io::Result<T> {
-    let lock_path = registry_lock_path();
+    let lock_path = registry_lock_path(roots);
     if let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -78,34 +80,38 @@ pub fn save_to_path(path: &Path, plugins: &[InstalledPluginInfo]) -> std::io::Re
 }
 
 pub fn update<T>(
+    roots: &ConfigRoots,
     mutation: impl FnOnce(&mut Vec<InstalledPluginInfo>) -> T,
 ) -> std::io::Result<(T, Vec<InstalledPluginInfo>)> {
-    with_registry_lock(|| {
-        let mut plugins = load_from_path_strict(&registry_path())?;
+    with_registry_lock(roots, || {
+        let mut plugins = load_from_path_strict(&registry_path(roots))?;
         let result = mutation(&mut plugins);
         plugins.sort_by(|left, right| left.plugin_id.cmp(&right.plugin_id));
-        save_to_path(&registry_path(), &plugins)?;
+        save_to_path(&registry_path(roots), &plugins)?;
         Ok((result, plugins))
     })
 }
 
-pub fn try_load() -> std::io::Result<Vec<InstalledPluginInfo>> {
-    read(Ok)
+pub fn try_load(roots: &ConfigRoots) -> std::io::Result<Vec<InstalledPluginInfo>> {
+    read(roots, Ok)
 }
 
 pub(crate) fn read<T>(
+    roots: &ConfigRoots,
     operation: impl FnOnce(Vec<InstalledPluginInfo>) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
-    with_registry_lock(|| operation(load_from_path_strict(&registry_path())?))
+    with_registry_lock(roots, || {
+        operation(load_from_path_strict(&registry_path(roots))?)
+    })
 }
 
 /// Load the global registry. Returns an empty vec on failure so a corrupt or
 /// missing file never blocks server startup; mutations still use strict reads.
-pub fn load() -> Vec<InstalledPluginInfo> {
-    match try_load() {
+pub fn load(roots: &ConfigRoots) -> Vec<InstalledPluginInfo> {
+    match try_load(roots) {
         Ok(plugins) => plugins,
         Err(err) => {
-            warn!(path = %registry_path().display(), err = %err, "failed to load plugin registry");
+            warn!(path = %registry_path(roots).display(), err = %err, "failed to load plugin registry");
             Vec::new()
         }
     }
@@ -391,12 +397,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn update_preserves_symlink_and_existing_plugin_settings() {
-        let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let base = temp_registry_path("update");
         let base = base.parent().unwrap();
-        let previous_config_home = std::env::var_os("XDG_CONFIG_HOME");
-        std::env::set_var("XDG_CONFIG_HOME", base);
-        let path = registry_path();
+        let roots = ConfigRoots::new(base, base);
+        let path = registry_path(&roots);
         let target = base.join("dotfiles/plugins.json");
         let mut existing = sample_plugin("example.existing");
         existing.enabled = false;
@@ -406,11 +410,9 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&target, &path).unwrap();
 
-        let result = update(|plugins| plugins.push(sample_plugin("example.added")));
-        match previous_config_home {
-            Some(previous) => std::env::set_var("XDG_CONFIG_HOME", previous),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
+        let result = update(&roots, |plugins| {
+            plugins.push(sample_plugin("example.added"))
+        });
 
         let (_, entries) = result.unwrap();
         assert_eq!(std::fs::read_link(&path).unwrap(), target);

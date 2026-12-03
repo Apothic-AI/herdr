@@ -103,6 +103,9 @@ impl AppPolicy {
 }
 
 pub struct App {
+    /// Config and state directories this app reads and writes. Resolved from the
+    /// environment in production; a test supplies a private pair.
+    roots: crate::config::ConfigRoots,
     pub state: AppState,
     pub(crate) pixel_mouse_available: bool,
     pub(crate) terminal_runtimes: crate::terminal::TerminalRuntimeRegistry,
@@ -190,13 +193,14 @@ fn background_update_check_enabled(background_updates: bool, check_enabled: bool
 }
 
 fn load_plugin_registry(
+    roots: &crate::config::ConfigRoots,
     persist_plugin_registry: bool,
     leases: &mut crate::plugin_installations::Leases,
 ) -> crate::app::state::InstalledPluginRegistry {
     if !persist_plugin_registry {
         return std::collections::HashMap::new();
     }
-    let entries = crate::plugin_installations::load(leases).unwrap_or_else(|err| {
+    let entries = crate::plugin_installations::load(roots, leases).unwrap_or_else(|err| {
         tracing::warn!(%err, "failed to load plugin installations");
         Vec::new()
     });
@@ -376,6 +380,11 @@ pub(crate) fn client_palette_for_appearance(
 }
 
 impl App {
+    /// The config/state roots this app resolves plugin paths against.
+    pub(crate) fn roots(&self) -> &crate::config::ConfigRoots {
+        &self.roots
+    }
+
     #[cfg(test)]
     pub fn new(
         config: &Config,
@@ -384,11 +393,53 @@ impl App {
         api_rx: tokio::sync::mpsc::UnboundedReceiver<crate::api::ApiRequestMessage>,
         event_hub: crate::api::EventHub,
     ) -> Self {
-        Self::try_new(config, policy, config_diagnostic, api_rx, event_hub)
-            .expect("test app startup")
+        Self::new_with_roots(
+            crate::config::ConfigRoots::from_env(),
+            config,
+            policy,
+            config_diagnostic,
+            api_rx,
+            event_hub,
+        )
+        .expect("test app startup")
+    }
+
+    /// Build an app over an explicit pair of config/state roots.
+    ///
+    /// Production resolves the roots from the environment once (`new`/`try_new`);
+    /// a test passes a private root so it never reads or writes the process
+    /// environment that its sibling tests share.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn new_with_roots(
+        roots: crate::config::ConfigRoots,
+        config: &Config,
+        policy: AppPolicy,
+        config_diagnostic: Option<String>,
+        api_rx: tokio::sync::mpsc::UnboundedReceiver<crate::api::ApiRequestMessage>,
+        event_hub: crate::api::EventHub,
+    ) -> std::io::Result<Self> {
+        Self::try_new_with_roots(roots, config, policy, config_diagnostic, api_rx, event_hub)
     }
 
     pub fn try_new(
+        config: &Config,
+        policy: AppPolicy,
+        config_diagnostic: Option<String>,
+        api_rx: tokio::sync::mpsc::UnboundedReceiver<crate::api::ApiRequestMessage>,
+        event_hub: crate::api::EventHub,
+    ) -> std::io::Result<Self> {
+        Self::try_new_with_roots(
+            crate::config::ConfigRoots::from_env(),
+            config,
+            policy,
+            config_diagnostic,
+            api_rx,
+            event_hub,
+        )
+    }
+
+    pub(crate) fn try_new_with_roots(
+        roots: crate::config::ConfigRoots,
         config: &Config,
         policy: AppPolicy,
         config_diagnostic: Option<String>,
@@ -417,6 +468,7 @@ impl App {
                 .map(|pane| pane.cwd.clone())
                 .collect::<Vec<_>>();
             plugin_installation_cleanup_allowed = crate::plugin_installations::retain_startup(
+                &roots,
                 &mut plugin_installation_leases,
                 &restored_cwds,
                 false,
@@ -566,6 +618,7 @@ impl App {
             agent_manifest_summaries,
             agent_manifest_update_status: crate::detect::manifest_update::load_status(),
             installed_plugins: load_plugin_registry(
+                &roots,
                 policy.persist_plugin_registry,
                 &mut plugin_installation_leases,
             ),
@@ -620,6 +673,7 @@ impl App {
             custom_commands::EndpointCommandRegistry::new(&state.keybinds.custom_commands);
 
         let mut app = Self {
+            roots,
             plugin_installation_leases,
             plugin_installation_cleanup_allowed,
             config_diagnostic_deadline: None,
@@ -716,7 +770,9 @@ impl App {
             api_rx,
             event_hub,
         )?;
+        let roots = app.roots().clone();
         if !crate::plugin_installations::retain_startup(
+            &roots,
             &mut app.plugin_installation_leases,
             &[],
             true,

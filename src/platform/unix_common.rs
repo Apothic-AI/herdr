@@ -308,6 +308,7 @@ pub(super) fn read_terminal_grid_size() -> std::io::Result<(u16, u16)> {
     crossterm::terminal::window_size().map(|size| (size.columns, size.rows))
 }
 
+#[cfg_attr(test, allow(dead_code))]
 fn set_sigpipe_disposition(handler: libc::sighandler_t) {
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = handler;
@@ -419,10 +420,18 @@ pub(crate) fn local_stream_peer_description(stream: &crate::ipc::LocalStream) ->
 }
 
 pub(crate) fn begin_cli_output() {
+    // Rust ignores SIGPIPE. A CLI restores the default so a closed stdout
+    // (`herdr ... | head`) ends the process quietly instead of writing into a
+    // dead pipe. That disposition is process-global, so a unit test printing
+    // through `cli::println!` must not install it: the next write to a closed
+    // pipe in an unrelated test would kill the whole test binary with SIGPIPE
+    // (observed as an exit-141 run with no `test result` line, swarm-zfwj).
+    #[cfg(not(test))]
     set_sigpipe_disposition(libc::SIG_DFL);
 }
 
 pub(crate) fn end_cli_output() {
+    #[cfg(not(test))]
     set_sigpipe_disposition(libc::SIG_IGN);
 }
 

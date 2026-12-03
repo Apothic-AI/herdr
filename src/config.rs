@@ -3,6 +3,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 mod io;
 mod keybinds;
 mod model;
+mod roots;
 mod sidebar;
 mod sound;
 mod tab_bar;
@@ -39,7 +40,9 @@ pub use self::{
 };
 
 pub(crate) use self::keybinds::parse_key_combo;
+pub(crate) use self::roots::ConfigRoots;
 pub(crate) use self::write::{update_file_at, write_edit, ConfigEdit};
+
 pub(crate) use self::{
     io::upsert_top_level_bool,
     tab_bar::{

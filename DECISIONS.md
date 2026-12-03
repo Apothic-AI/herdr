@@ -54,3 +54,53 @@ append an entry after landing a change. A few lines per entry, not an essay.
   between sibling panes.
 - **If reverted:** herdr reports `working` for a hung lane whenever the stale screen shows a
   spinner, and consumers lose the `stalled`/`dead` statuses and `stalled_seconds`.
+
+## 2026-12-03 — plugin tests own their config roots instead of the process environment (swarm-zfwj)
+
+- **Problem:** the plugin test module mutated `XDG_CONFIG_HOME`/`XDG_STATE_HOME` with
+  `std::env::set_var` while the test harness ran its tests in parallel threads, and every plugin
+  path was resolved by reading that same global. A sibling test could therefore see another
+  test's temp root, or compare a child's injected paths against a root that had already been
+  restored. Measured on this checkout before the change: `cargo test --bin herdr
+  app::api::plugins::tests::` failed in 4 of 5 runs (1-2 failures each), on three different tests
+  (`plugin_pane_open_injects_plugin_paths_and_protects_overrides`,
+  `manifest_action_invoke_injects_plugin_paths`,
+  `plugin_link_seeds_stable_config_dir_from_legacy_unhashed_dir`). The same test passed alone.
+- **Change:** `crate::config::ConfigRoots` (`src/config/roots.rs`) is a small value holding the
+  config and state roots. It is threaded as an explicit parameter through the whole plugin
+  subsystem — `plugin_paths`, `persist::plugin_registry`, `plugin_installations`,
+  `app/api/plugins/{env,manifest,panes,runtime}` and `cli::plugin` — so no function in that path
+  reads `config_dir()`/`state_dir()` any more. `App` owns one (`App::new`/`try_new` resolve it
+  from the environment once; `App::new_with_roots` takes one), and the plugin tests build their
+  app over a unique temp root (`test_roots()`), assert against `app.roots()`, and no longer call
+  `std::env::set_var` at all. The CLI resolves `ConfigRoots::from_env()` at the command entry and
+  passes it down; child processes still get paths through their own environment
+  (`HERDR_PLUGIN_CONFIG_DIR`, `Command::env`), which is per-process data, not a shared global.
+  Two further process-global hazards found while measuring are fixed in the same entry:
+  `platform::begin_cli_output` no longer installs `SIGPIPE=SIG_DFL` in test builds (a unit test
+  printing through `cli::println!` used to disarm the whole harness, which then died with exit
+  141 on an unrelated test's closed pipe), and `plugin_launch_survives_executable_replacement`
+  retries its spawn on `ETXTBSY`, which a concurrent fork during its `fs::copy` would cause.
+- **Why this approach:** the parameter removes the shared state instead of scheduling access to it.
+  A shared mutex (the tree already has `config::test_config_env_lock` and a second,
+  `integration::env::integration_env_lock`) hides the coupling: a reader that does not opt in is
+  still racy, which is exactly how this bug survived — the failing test held no lock, because
+  holding a lock is not something a reader can be made to do reliably. `#[ignore]` was not
+  considered: an ignored test is an untested path with a receipt. Process-per-test runners
+  (`cargo nextest`) would also work but change the suite command and leave the same hazard in
+  `cargo test`. The type system now enforces the property: a plugin path function cannot be
+  called without roots, so the environment cannot leak back in without a compile error.
+- **Tested:** plugin module `cargo test --bin herdr app::api::plugins::tests::` green 25/25 times
+  back to back (58 tests). Before the change, 4 of 5 runs failed. Regression test added:
+  `plugin_paths_come_from_the_app_roots_not_the_environment`. Full runs are in the task report.
+  Build/tests ran **degraded-local**: `cargo-remote-3000` is unavailable (the fly builder does not
+  resolve and there is no token — open operator ask), so everything above ran locally with the
+  pinned `ZIG=/home/bitnom/.local/share/mise/installs/zig/0.16.0/zig cargo test`, without changing
+  the machine's default toolchain. Note that `cargo test --test cli` has mass failures on this
+  machine (17-20 tests: sessions, agents, worktrees) that reproduce identically on pristine
+  `HEAD` without this change; they are environmental and are not addressed here.
+- **If reverted:** the plugin module goes back to reading and writing a process-global to choose
+  its directories, so `cargo test` fails intermittently in that module again (measured 4 of 5
+  runs), the plugin tests write into the user's real `~/.config/herdr-dev` when they do not pin a
+  root, the unit-test binary can be killed by SIGPIPE after any test prints through the CLI
+  macros, and the executable-replacement test flakes with `ETXTBSY` under parallel load.

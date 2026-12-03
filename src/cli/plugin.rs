@@ -22,11 +22,19 @@ const PLUGIN_INSTALL_USAGE: &str =
     "usage: herdr plugin install [--ref REF] [--yes|-y] <owner>/<repo>[/subdir...]";
 
 pub(super) fn run_plugin_command(args: &[String]) -> std::io::Result<i32> {
+    let roots = crate::config::ConfigRoots::from_env();
+    run_plugin_command_with_roots(&roots, args)
+}
+
+fn run_plugin_command_with_roots(
+    roots: &crate::config::ConfigRoots,
+    args: &[String],
+) -> std::io::Result<i32> {
     match args.first().map(String::as_str) {
-        Some("install") => return plugin_install(&args[1..]),
-        Some("update") => return plugin_update(&args[1..]),
-        Some("uninstall") => return plugin_uninstall(&args[1..]),
-        Some("config-dir") => return plugin_config_dir_command(&args[1..]),
+        Some("install") => return plugin_install(roots, &args[1..]),
+        Some("update") => return plugin_update(roots, &args[1..]),
+        Some("uninstall") => return plugin_uninstall(roots, &args[1..]),
+        Some("config-dir") => return plugin_config_dir_command(roots, &args[1..]),
         _ => {}
     }
     let (method, json) = match projection::parse(
@@ -43,25 +51,31 @@ pub(super) fn run_plugin_command(args: &[String]) -> std::io::Result<i32> {
         Err(ParseError::Clap(error)) => return super::print_clap_error(&error),
     };
     match method {
-        Method::PluginLink(params) => plugin_link(params),
-        Method::PluginList(params) => plugin_list(params, json),
+        Method::PluginLink(params) => plugin_link(roots, params),
+        Method::PluginList(params) => plugin_list(roots, params, json),
         method => print_plugin_response(method),
     }
 }
 
-fn plugin_link(params: PluginLinkParams) -> std::io::Result<i32> {
+fn plugin_link(
+    roots: &crate::config::ConfigRoots,
+    params: PluginLinkParams,
+) -> std::io::Result<i32> {
     let response = match super::send_request(&Request {
         id: "cli:plugin".into(),
         method: Method::PluginLink(params.clone()),
     }) {
         Ok(response) => response,
-        Err(err) if is_connection_error(&err) => offline_plugin_link_response(&params)?,
+        Err(err) if is_connection_error(&err) => offline_plugin_link_response(roots, &params)?,
         Err(err) => return Err(err),
     };
     super::print_response(&response)
 }
 
-fn plugin_config_dir_command(args: &[String]) -> std::io::Result<i32> {
+fn plugin_config_dir_command(
+    roots: &crate::config::ConfigRoots,
+    args: &[String],
+) -> std::io::Result<i32> {
     let Some(plugin_id) = args.first() else {
         eprintln!("usage: herdr plugin config-dir <plugin_id>");
         return Ok(2);
@@ -70,25 +84,29 @@ fn plugin_config_dir_command(args: &[String]) -> std::io::Result<i32> {
         eprintln!("usage: herdr plugin config-dir <plugin_id>");
         return Ok(2);
     }
-    let path = crate::plugin_paths::plugin_config_dir(plugin_id);
-    crate::plugin_paths::ensure_plugin_user_dirs(plugin_id)?;
+    let path = crate::plugin_paths::plugin_config_dir(roots, plugin_id);
+    crate::plugin_paths::ensure_plugin_user_dirs(roots, plugin_id)?;
     println!("{}", path.display());
     Ok(0)
 }
 
-fn plugin_list(params: PluginListParams, json: bool) -> std::io::Result<i32> {
+fn plugin_list(
+    roots: &crate::config::ConfigRoots,
+    params: PluginListParams,
+    json: bool,
+) -> std::io::Result<i32> {
     let response = match super::send_request(&Request {
         id: "cli:plugin".into(),
         method: Method::PluginList(params.clone()),
     }) {
         Ok(response) => response,
-        Err(err) if is_connection_error(&err) => offline_plugin_list_response(&params)?,
+        Err(err) if is_connection_error(&err) => offline_plugin_list_response(roots, &params)?,
         Err(err) => return Err(err),
     };
     if json {
         return super::print_response(&response);
     }
-    print_plugin_list_human(&response)
+    print_plugin_list_human(roots, &response)
 }
 
 #[derive(Debug)]
@@ -131,7 +149,7 @@ fn parse_plugin_install_args(args: &[String]) -> Result<PluginInstallArgs, Strin
     })
 }
 
-fn plugin_install(args: &[String]) -> std::io::Result<i32> {
+fn plugin_install(roots: &crate::config::ConfigRoots, args: &[String]) -> std::io::Result<i32> {
     let PluginInstallArgs {
         source,
         requested_ref,
@@ -149,7 +167,7 @@ fn plugin_install(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     }
 
-    match install_github_plugin(source, requested_ref, yes, true, None) {
+    match install_github_plugin(roots, source, requested_ref, yes, true, None) {
         Ok(code) => Ok(code),
         Err(err) => {
             eprintln!("{err}");
@@ -158,7 +176,7 @@ fn plugin_install(args: &[String]) -> std::io::Result<i32> {
     }
 }
 
-fn plugin_update(args: &[String]) -> std::io::Result<i32> {
+fn plugin_update(roots: &crate::config::ConfigRoots, args: &[String]) -> std::io::Result<i32> {
     let mut targets = Vec::new();
     let mut yes = false;
     for arg in args {
@@ -174,7 +192,7 @@ fn plugin_update(args: &[String]) -> std::io::Result<i32> {
 
     let installed = match live_installed_plugins() {
         Ok(plugins) => plugins,
-        Err(err) if is_connection_error(&err) => crate::persist::plugin_registry::try_load()?,
+        Err(err) if is_connection_error(&err) => crate::persist::plugin_registry::try_load(roots)?,
         Err(err) => return Err(err),
     };
     let plugins = if targets.is_empty() {
@@ -238,6 +256,7 @@ fn plugin_update(args: &[String]) -> std::io::Result<i32> {
             }
         };
         match install_github_plugin(
+            roots,
             source,
             plugin.source.requested_ref.clone(),
             yes,
@@ -255,6 +274,7 @@ fn plugin_update(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn install_github_plugin(
+    roots: &crate::config::ConfigRoots,
     source: GithubPluginSource,
     requested_ref: Option<String>,
     yes: bool,
@@ -262,7 +282,7 @@ fn install_github_plugin(
     updating_plugin: Option<&InstalledPluginInfo>,
 ) -> std::io::Result<i32> {
     let updating = updating_plugin.is_some();
-    let temp_root = create_plugin_temp_dir(if updating { "update" } else { "install" })?;
+    let temp_root = create_plugin_temp_dir(roots, if updating { "update" } else { "install" })?;
     let checkout = temp_root.join("checkout");
     let install_result = (|| {
         git_checkout(&source, requested_ref.as_deref(), &checkout)?;
@@ -277,8 +297,8 @@ fn install_github_plugin(
                 )));
             }
         }
-        let _checkout_lock = lock_managed_checkout(&preview_plugin.plugin_id)?;
-        let existing = installed_plugin_info(&preview_plugin.plugin_id)?;
+        let _checkout_lock = lock_managed_checkout(roots, &preview_plugin.plugin_id)?;
+        let existing = installed_plugin_info(roots, &preview_plugin.plugin_id)?;
         if let Some(expected) = updating_plugin {
             ensure_update_target_unchanged(expected, existing.as_ref())?;
         }
@@ -309,7 +329,7 @@ fn install_github_plugin(
             return Ok(false);
         }
         let installation =
-            crate::plugin_paths::create_managed_installation(&preview_plugin.plugin_id)?;
+            crate::plugin_paths::create_managed_installation(roots, &preview_plugin.plugin_id)?;
         let installation_lease = crate::plugin_installations::create_lease(&installation)?;
         let final_checkout = installation.join("checkout");
         let mut activation_attempted = false;
@@ -332,9 +352,9 @@ fn install_github_plugin(
             plugin.source = source_info;
             activation_attempted = true;
             if let Some(expected) = updating_plugin {
-                persist_updated_plugin(&plugin, expected)?;
+                persist_updated_plugin(roots, &plugin, expected)?;
             } else {
-                persist_plugin_offline(&plugin, true)?;
+                persist_plugin_offline(roots, &plugin, true)?;
             }
             Ok::<InstalledPluginInfo, io::Error>(plugin)
         })();
@@ -351,7 +371,7 @@ fn install_github_plugin(
                     )));
                 }
                 if let Err(cleanup_err) =
-                    crate::persist::plugin_registry::with_registry_lock(|| {
+                    crate::persist::plugin_registry::with_registry_lock(roots, || {
                         std::fs::remove_dir_all(&installation)
                     })
                 {
@@ -371,14 +391,14 @@ fn install_github_plugin(
         );
         println!(
             "Config: {}",
-            crate::plugin_paths::plugin_config_dir(&plugin.plugin_id).display()
+            crate::plugin_paths::plugin_config_dir(roots, &plugin.plugin_id).display()
         );
         Ok(true)
     })();
     let _ = std::fs::remove_dir_all(&temp_root);
     install_result.map(|cleanup| {
         if cleanup {
-            if let Err(err) = crate::plugin_installations::cleanup() {
+            if let Err(err) = crate::plugin_installations::cleanup(roots) {
                 eprintln!("Plugin cleanup deferred: {err}");
             }
         }
@@ -386,7 +406,7 @@ fn install_github_plugin(
     })
 }
 
-fn plugin_uninstall(args: &[String]) -> std::io::Result<i32> {
+fn plugin_uninstall(roots: &crate::config::ConfigRoots, args: &[String]) -> std::io::Result<i32> {
     let Some(target) = args.first() else {
         eprintln!("usage: herdr plugin uninstall <plugin_id|owner/repo[/subdir...]>");
         return Ok(2);
@@ -398,7 +418,7 @@ fn plugin_uninstall(args: &[String]) -> std::io::Result<i32> {
 
     let (plugin_id, existing) = match GithubPluginSource::parse(target) {
         Ok(source) => {
-            let existing = installed_plugin_by_github_source(&source)?;
+            let existing = installed_plugin_by_github_source(roots, &source)?;
             let Some(existing) = existing else {
                 eprintln!("plugin not installed: {}", source.display());
                 return Ok(1);
@@ -408,7 +428,7 @@ fn plugin_uninstall(args: &[String]) -> std::io::Result<i32> {
         Err(_) => {
             let existing = match live_installed_plugin_info(target) {
                 Ok(plugin) => plugin,
-                Err(err) if is_connection_error(&err) => registry_plugin_info(target),
+                Err(err) if is_connection_error(&err) => registry_plugin_info(roots, target),
                 Err(err) => return Err(err),
             };
             (target.clone(), existing)
@@ -417,7 +437,7 @@ fn plugin_uninstall(args: &[String]) -> std::io::Result<i32> {
     let _checkout_lock = existing
         .as_ref()
         .filter(|plugin| plugin.source.kind == PluginSourceKind::Github)
-        .map(|_| lock_managed_checkout(&plugin_id))
+        .map(|_| lock_managed_checkout(roots, &plugin_id))
         .transpose()?;
 
     match super::send_request(&Request {
@@ -436,7 +456,7 @@ fn plugin_uninstall(args: &[String]) -> std::io::Result<i32> {
             }
         }
         Err(err) if is_connection_error(&err) => {
-            let (removed, _) = crate::persist::plugin_registry::update(|plugins| {
+            let (removed, _) = crate::persist::plugin_registry::update(roots, |plugins| {
                 let before = plugins.len();
                 plugins.retain(|plugin| plugin.plugin_id != plugin_id);
                 before != plugins.len()
@@ -699,11 +719,12 @@ fn load_cli_plugin_manifest(path: &Path, enabled: bool) -> std::io::Result<Insta
 }
 
 fn persist_plugin_offline(
+    roots: &crate::config::ConfigRoots,
     plugin: &InstalledPluginInfo,
     preserve_enabled: bool,
 ) -> std::io::Result<()> {
-    crate::plugin_paths::ensure_plugin_user_dirs(&plugin.plugin_id)?;
-    crate::persist::plugin_registry::update(|plugins| {
+    crate::plugin_paths::ensure_plugin_user_dirs(roots, &plugin.plugin_id)?;
+    crate::persist::plugin_registry::update(roots, |plugins| {
         let mut plugin = plugin.clone();
         if preserve_enabled {
             if let Some(existing) = plugins
@@ -720,10 +741,11 @@ fn persist_plugin_offline(
 }
 
 fn persist_updated_plugin(
+    roots: &crate::config::ConfigRoots,
     plugin: &InstalledPluginInfo,
     expected: &InstalledPluginInfo,
 ) -> std::io::Result<()> {
-    let (updated, _) = crate::persist::plugin_registry::update(|plugins| {
+    let (updated, _) = crate::persist::plugin_registry::update(roots, |plugins| {
         let Some(current) = plugins
             .iter_mut()
             .find(|entry| entry.plugin_id == expected.plugin_id)
@@ -748,10 +770,13 @@ fn persist_updated_plugin(
     }
 }
 
-fn installed_plugin_info(plugin_id: &str) -> std::io::Result<Option<InstalledPluginInfo>> {
+fn installed_plugin_info(
+    roots: &crate::config::ConfigRoots,
+    plugin_id: &str,
+) -> std::io::Result<Option<InstalledPluginInfo>> {
     match live_installed_plugin_info(plugin_id) {
         Ok(plugin) => Ok(plugin),
-        Err(err) if is_connection_error(&err) => Ok(registry_plugin_info(plugin_id)),
+        Err(err) if is_connection_error(&err) => Ok(registry_plugin_info(roots, plugin_id)),
         Err(err) => Err(err),
     }
 }
@@ -772,11 +797,12 @@ fn live_installed_plugin_info(plugin_id: &str) -> std::io::Result<Option<Install
 }
 
 fn installed_plugin_by_github_source(
+    roots: &crate::config::ConfigRoots,
     source: &GithubPluginSource,
 ) -> std::io::Result<Option<InstalledPluginInfo>> {
     let plugins = match live_installed_plugins() {
         Ok(plugins) => plugins,
-        Err(err) if is_connection_error(&err) => registry_plugins(),
+        Err(err) if is_connection_error(&err) => registry_plugins(roots),
         Err(err) => return Err(err),
     };
     Ok(plugin_by_github_source(plugins, source))
@@ -795,14 +821,17 @@ fn live_installed_plugins() -> std::io::Result<Vec<InstalledPluginInfo>> {
     plugin_list_from_response(response)
 }
 
-fn registry_plugin_info(plugin_id: &str) -> Option<InstalledPluginInfo> {
-    registry_plugins()
+fn registry_plugin_info(
+    roots: &crate::config::ConfigRoots,
+    plugin_id: &str,
+) -> Option<InstalledPluginInfo> {
+    registry_plugins(roots)
         .into_iter()
         .find(|plugin| plugin.plugin_id == plugin_id)
 }
 
-fn registry_plugins() -> Vec<InstalledPluginInfo> {
-    crate::persist::plugin_registry::load()
+fn registry_plugins(roots: &crate::config::ConfigRoots) -> Vec<InstalledPluginInfo> {
+    crate::persist::plugin_registry::load(roots)
 }
 
 fn plugin_info_from_list_response(
@@ -848,9 +877,12 @@ fn plugin_matches_github_source(plugin: &InstalledPluginInfo, source: &GithubPlu
         && plugin.source.subdir.as_deref() == source.subdir.as_deref()
 }
 
-fn offline_plugin_link_response(params: &PluginLinkParams) -> std::io::Result<serde_json::Value> {
+fn offline_plugin_link_response(
+    roots: &crate::config::ConfigRoots,
+    params: &PluginLinkParams,
+) -> std::io::Result<serde_json::Value> {
     let plugin = load_cli_plugin_manifest(Path::new(&params.path), params.enabled)?;
-    persist_plugin_offline(&plugin, false)?;
+    persist_plugin_offline(roots, &plugin, false)?;
     serde_json::to_value(SuccessResponse {
         id: "cli:plugin".into(),
         result: ResponseResult::PluginLinked { plugin },
@@ -858,8 +890,11 @@ fn offline_plugin_link_response(params: &PluginLinkParams) -> std::io::Result<se
     .map_err(std::io::Error::other)
 }
 
-fn offline_plugin_list_response(params: &PluginListParams) -> std::io::Result<serde_json::Value> {
-    let entries = crate::persist::plugin_registry::load();
+fn offline_plugin_list_response(
+    roots: &crate::config::ConfigRoots,
+    params: &PluginListParams,
+) -> std::io::Result<serde_json::Value> {
+    let entries = crate::persist::plugin_registry::load(roots);
     let mut plugins =
         crate::persist::plugin_registry::reload_manifests(entries, |path, enabled| {
             crate::app::load_plugin_manifest(path, enabled).map_err(|(_, msg)| msg)
@@ -880,7 +915,10 @@ fn offline_plugin_list_response(params: &PluginListParams) -> std::io::Result<se
     .map_err(std::io::Error::other)
 }
 
-fn print_plugin_list_human(response: &serde_json::Value) -> std::io::Result<i32> {
+fn print_plugin_list_human(
+    roots: &crate::config::ConfigRoots,
+    response: &serde_json::Value,
+) -> std::io::Result<i32> {
     if response.get("error").is_some() {
         return super::print_response(response);
     }
@@ -919,7 +957,7 @@ fn print_plugin_list_human(response: &serde_json::Value) -> std::io::Result<i32>
         );
         println!(
             "  config: {}",
-            crate::plugin_paths::plugin_config_dir(&plugin.plugin_id).display()
+            crate::plugin_paths::plugin_config_dir(roots, &plugin.plugin_id).display()
         );
         for warning in plugin.warnings {
             println!("  warning: {warning}");
@@ -1310,8 +1348,11 @@ fn confirm(prompt: &str) -> std::io::Result<bool> {
     Ok(matches!(line.trim(), "y" | "Y" | "yes" | "YES" | "Yes"))
 }
 
-fn create_plugin_temp_dir(label: &str) -> std::io::Result<PathBuf> {
-    let path = crate::plugin_paths::managed_plugins_dir().join(format!(
+fn create_plugin_temp_dir(
+    roots: &crate::config::ConfigRoots,
+    label: &str,
+) -> std::io::Result<PathBuf> {
+    let path = crate::plugin_paths::managed_plugins_dir(roots).join(format!(
         ".tmp-{label}-{}-{}",
         std::process::id(),
         current_unix_ms()
@@ -1320,8 +1361,11 @@ fn create_plugin_temp_dir(label: &str) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-fn lock_managed_checkout(plugin_id: &str) -> std::io::Result<std::fs::File> {
-    let lock_path = crate::plugin_paths::managed_checkout_lock_path(plugin_id);
+fn lock_managed_checkout(
+    roots: &crate::config::ConfigRoots,
+    plugin_id: &str,
+) -> std::io::Result<std::fs::File> {
+    let lock_path = crate::plugin_paths::managed_checkout_lock_path(roots, plugin_id);
     if let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1387,6 +1431,17 @@ mod tests {
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
         format!("test.{label}.{}.{nanos}", std::process::id())
+    }
+
+    fn unique_plugin_temp_base(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "herdr-cli-plugin-{label}-{}-{nanos}",
+            std::process::id()
+        ))
     }
 
     fn github_plugin(
@@ -1612,10 +1667,11 @@ mod tests {
 
     #[test]
     fn cli_user_dir_creation_seeds_legacy_config_before_printing_config_dir() {
+        let roots = crate::config::ConfigRoots::under(&unique_plugin_temp_base("legacy-config"));
         let plugin_id = unique_plugin_id("legacy-config");
-        let config_dir = crate::plugin_paths::plugin_config_dir(&plugin_id);
-        let state_dir = crate::plugin_paths::plugin_state_dir(&plugin_id);
-        let legacy_dir = crate::config::config_dir().join("plugins").join(&plugin_id);
+        let config_dir = crate::plugin_paths::plugin_config_dir(&roots, &plugin_id);
+        let state_dir = crate::plugin_paths::plugin_state_dir(&roots, &plugin_id);
+        let legacy_dir = roots.config().join("plugins").join(&plugin_id);
         let _ = std::fs::remove_dir_all(&config_dir);
         let _ = std::fs::remove_dir_all(&state_dir);
         let _ = std::fs::remove_dir_all(&legacy_dir);
@@ -1623,7 +1679,7 @@ mod tests {
         std::fs::write(legacy_dir.join(".env"), "TOKEN=legacy\n").unwrap();
 
         assert_eq!(
-            plugin_config_dir_command(std::slice::from_ref(&plugin_id)).unwrap(),
+            plugin_config_dir_command(&roots, std::slice::from_ref(&plugin_id)).unwrap(),
             0
         );
 

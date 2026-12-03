@@ -40,7 +40,9 @@ impl App {
         if !self.policy.persist_plugin_registry {
             return Ok(());
         }
-        let entries = crate::plugin_installations::load(&mut self.plugin_installation_leases)?;
+        let roots = self.roots().clone();
+        let entries =
+            crate::plugin_installations::load(&roots, &mut self.plugin_installation_leases)?;
         self.replace_installed_plugins(entries);
         Ok(())
     }
@@ -52,7 +54,7 @@ impl App {
         if !self.policy.persist_plugin_registry {
             return Ok(mutation(&mut self.state.installed_plugins));
         }
-        let (result, _) = crate::persist::plugin_registry::update(|entries| {
+        let (result, _) = crate::persist::plugin_registry::update(self.roots(), |entries| {
             let mut registry = entries
                 .drain(..)
                 .map(|plugin| (plugin.plugin_id.clone(), plugin))
@@ -71,12 +73,12 @@ impl App {
             Err((code, message)) => return encode_error(id, code, message),
         };
         if let Some(source) = params.source {
-            match normalize_plugin_source(&plugin, source) {
+            match normalize_plugin_source(self.roots(), &plugin, source) {
                 Ok(source) => plugin.source = source,
                 Err((code, message)) => return encode_error(id, code, message),
             }
         }
-        if let Err(err) = env::ensure_plugin_user_dirs(&plugin) {
+        if let Err(err) = env::ensure_plugin_user_dirs(self.roots(), &plugin) {
             return encode_error(id, "plugin_user_dir_create_failed", err.to_string());
         }
         if let Err(err) = self.update_installed_plugins(|plugins| {
@@ -943,15 +945,27 @@ action = "open"
         std::fs::remove_dir_all(root).expect("remove test plugin");
     }
 
-    fn test_app() -> App {
+    /// A private config/state root for one test. Nothing here touches the
+    /// process environment, so tests cannot observe each other's roots.
+    fn test_roots() -> crate::config::ConfigRoots {
+        crate::config::ConfigRoots::under(&unique_temp_path("plugin-roots"))
+    }
+
+    fn test_app_with_roots(roots: crate::config::ConfigRoots) -> App {
         let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
-        App::new(
+        App::new_with_roots(
+            roots,
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,
             None,
             api_rx,
             crate::api::EventHub::default(),
         )
+        .expect("test app startup")
+    }
+
+    fn test_app() -> App {
+        test_app_with_roots(test_roots())
     }
 
     fn response_result(response: &str) -> ResponseResult {
@@ -968,11 +982,68 @@ action = "open"
         std::env::temp_dir().join(format!("herdr-{name}-{}-{nanos}", std::process::id()))
     }
 
+    /// Spawn an executable that was just written with `std::fs::copy`.
+    ///
+    /// The copy holds a write descriptor open. A sibling test that forks in that
+    /// window passes the descriptor to its child, and `execve` of the copy then
+    /// fails with `ETXTBSY` ("Text file busy") until that child execs. The
+    /// window is microseconds wide, so retrying is the cure; without it this
+    /// test fails roughly one run in ten on a busy suite.
+    fn spawn_after_copy(
+        executable: &std::path::Path,
+        mut configure: impl FnMut(&mut std::process::Command),
+    ) -> std::io::Result<std::process::Output> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let mut command = std::process::Command::new(executable);
+            configure(&mut command);
+            match command.output() {
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "freshly written executable stayed busy: {err}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                other => return other,
+            }
+        }
+    }
+
     fn canonical_path_string(path: &std::path::Path) -> String {
         path.canonicalize()
             .unwrap_or_else(|_| path.to_path_buf())
             .display()
             .to_string()
+    }
+
+    /// Plugin paths come from the app's explicit roots, never from the process
+    /// environment.
+    ///
+    /// This is the property that makes the module safe to run in parallel: the
+    /// sibling tests here used to write `XDG_CONFIG_HOME` mid-run, and an app
+    /// reading that global for its plugin paths could inject one test's temp
+    /// root into another test's child, or compare against a root that had
+    /// already been restored (swarm-zfwj). Two apps must resolve their own
+    /// roots even while the environment says something else.
+    #[test]
+    fn plugin_paths_come_from_the_app_roots_not_the_environment() {
+        let first = test_app();
+        let second = test_app();
+        assert_ne!(first.roots(), second.roots());
+
+        let environment_root = crate::config::config_dir();
+        for app in [&first, &second] {
+            let config_dir = super::env::plugin_config_dir(app.roots(), "example.isolated");
+            let state_dir = super::env::plugin_state_dir(app.roots(), "example.isolated");
+            assert!(config_dir.starts_with(app.roots().config()));
+            assert!(state_dir.starts_with(app.roots().state()));
+            assert!(
+                !config_dir.starts_with(&environment_root),
+                "plugin config dir {} must not be derived from the process environment",
+                config_dir.display()
+            );
+        }
     }
 
     /// Wait for non-empty contents at `path`. Shell `>` creates the file empty
@@ -1064,8 +1135,8 @@ action = "bootstrap"
     fn plugin_link_creates_stable_config_and_state_dirs() {
         let mut app = test_app();
         let root = unique_temp_path("plugin-link-dirs");
-        let config_dir = super::env::plugin_config_dir("example.config-dirs");
-        let state_dir = super::env::plugin_state_dir("example.config-dirs");
+        let config_dir = super::env::plugin_config_dir(app.roots(), "example.config-dirs");
+        let state_dir = super::env::plugin_state_dir(app.roots(), "example.config-dirs");
         let _ = std::fs::remove_dir_all(&config_dir);
         let _ = std::fs::remove_dir_all(&state_dir);
         write_manifest_content(
@@ -1093,9 +1164,11 @@ platforms = ["linux", "macos", "windows"]
     fn plugin_link_seeds_stable_config_dir_from_legacy_unhashed_dir() {
         let mut app = test_app();
         let root = unique_temp_path("plugin-link-legacy-config");
-        let config_dir = super::env::plugin_config_dir("example.legacy-config");
-        let state_dir = super::env::plugin_state_dir("example.legacy-config");
-        let legacy_dir = crate::config::config_dir()
+        let config_dir = super::env::plugin_config_dir(app.roots(), "example.legacy-config");
+        let state_dir = super::env::plugin_state_dir(app.roots(), "example.legacy-config");
+        let legacy_dir = app
+            .roots()
+            .config()
             .join("plugins")
             .join("example.legacy-config");
         let _ = std::fs::remove_dir_all(&config_dir);
@@ -1892,14 +1965,15 @@ command = ["sh", "-c", '"$HERDR_BIN_PATH" --list >/dev/null; printf "%s\n" "$?" 
         std::fs::create_dir_all(&root).unwrap();
         let executable = root.join("herdr test");
         std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
-        let result = std::process::Command::new(&executable)
-            .args([
-                "--exact",
-                "app::api::plugins::tests::plugin_launch_survives_executable_replacement",
-                "--nocapture",
-            ])
-            .env(CHILD_ROOT, &root)
-            .output();
+        let result = spawn_after_copy(&executable, |command| {
+            command
+                .args([
+                    "--exact",
+                    "app::api::plugins::tests::plugin_launch_survives_executable_replacement",
+                    "--nocapture",
+                ])
+                .env(CHILD_ROOT, &root);
+        });
         std::fs::remove_dir_all(&root).unwrap();
         let output = result.unwrap();
         assert!(
@@ -2099,10 +2173,7 @@ command = ["sh", "-c", "printf '%s\n%s\n%s\n' \"$HERDR_PLUGIN_ROOT\" \"$HERDR_PL
         assert_eq!(
             lines.next(),
             Some(
-                crate::config::config_dir()
-                    .join("plugins")
-                    .join("config")
-                    .join("example.path-env")
+                super::env::plugin_config_dir(app.roots(), "example.path-env")
                     .display()
                     .to_string()
                     .as_str()
@@ -2111,9 +2182,7 @@ command = ["sh", "-c", "printf '%s\n%s\n%s\n' \"$HERDR_PLUGIN_ROOT\" \"$HERDR_PL
         assert_eq!(
             lines.next(),
             Some(
-                crate::config::state_dir()
-                    .join("plugins")
-                    .join("example.path-env")
+                super::env::plugin_state_dir(app.roots(), "example.path-env")
                     .display()
                     .to_string()
                     .as_str()
@@ -2629,20 +2698,17 @@ command = ["sh", "-c", "printf %s ${{HERDR_PANE_ID-unset}} > '{}'; sleep 1"]
 
     #[test]
     fn non_cli_plugin_consumers_refresh_global_enabled_state() {
-        let _guard = crate::config::test_config_env_lock().lock().unwrap();
-        let previous_config_home = std::env::var_os("XDG_CONFIG_HOME");
         let base = unique_temp_path("plugin-global-refresh");
-        std::env::set_var("XDG_CONFIG_HOME", &base);
+        let mut app = test_app_with_roots(crate::config::ConfigRoots::under(&base));
         let root = base.join("plugin");
         write_manifest(&root);
         let plugin = load_plugin_manifest(&root.display().to_string(), false).unwrap();
-        crate::persist::plugin_registry::update(|plugins| {
+        crate::persist::plugin_registry::update(app.roots(), |plugins| {
             plugins.retain(|entry| entry.plugin_id != plugin.plugin_id);
             plugins.push(plugin.clone());
         })
         .unwrap();
 
-        let mut app = test_app();
         app.policy.persist_plugin_registry = true;
         let workspace = crate::workspace::Workspace::test_new("plugin-refresh");
         let pane_id = workspace.tabs[0].root_pane;
@@ -2715,32 +2781,33 @@ command = ["sh", "-c", "printf %s ${{HERDR_PANE_ID-unset}} > '{}'; sleep 1"]
         assert_eq!(app.state.plugin_command_logs.len(), logs_before);
 
         let _ = std::fs::remove_dir_all(&base);
-        match previous_config_home {
-            Some(previous) => std::env::set_var("XDG_CONFIG_HOME", previous),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
     }
 
     #[test]
     fn running_plugin_command_keeps_its_files_after_app_teardown() {
-        let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let base = unique_temp_path("plugin-worker-lease");
-        let previous_config = std::env::var_os("XDG_CONFIG_HOME");
-        let previous_state = std::env::var_os("XDG_STATE_HOME");
-        std::env::set_var("XDG_CONFIG_HOME", &base);
-        std::env::set_var("XDG_STATE_HOME", base.join("state"));
-        let installation =
-            crate::plugin_paths::create_managed_installation("example.worktree-bootstrap").unwrap();
+        let mut app = test_app_with_roots(crate::config::ConfigRoots::under(&base));
+        let installation = crate::plugin_paths::create_managed_installation(
+            app.roots(),
+            "example.worktree-bootstrap",
+        )
+        .unwrap();
         let root = installation.join("checkout");
         write_manifest(&root);
-        std::fs::create_dir_all(crate::plugin_paths::managed_plugins_dir().join(".locks")).unwrap();
+        std::fs::create_dir_all(
+            crate::plugin_paths::managed_plugins_dir(app.roots()).join(".locks"),
+        )
+        .unwrap();
         std::fs::write(root.join("payload"), "original").unwrap();
         drop(crate::plugin_installations::create_lease(&installation).unwrap());
         let mut plugin = load_plugin_manifest(&root.to_string_lossy(), true).unwrap();
         plugin.source.managed_path = Some(root.display().to_string());
-        crate::persist::plugin_registry::update(|entries| *entries = vec![plugin.clone()]).unwrap();
-        let mut app = test_app();
-        crate::plugin_installations::load(&mut app.plugin_installation_leases).unwrap();
+        crate::persist::plugin_registry::update(app.roots(), |entries| {
+            *entries = vec![plugin.clone()]
+        })
+        .unwrap();
+        let roots = app.roots().clone();
+        crate::plugin_installations::load(&roots, &mut app.plugin_installation_leases).unwrap();
         let command = vec![
             std::env::current_exe()
                 .unwrap()
@@ -2763,9 +2830,9 @@ command = ["sh", "-c", "printf %s ${{HERDR_PANE_ID-unset}} > '{}'; sleep 1"]
             read_capture_when_ready(&root.join("ready"), || {}).trim(),
             "ready"
         );
-        crate::persist::plugin_registry::update(Vec::clear).unwrap();
+        crate::persist::plugin_registry::update(&roots, Vec::clear).unwrap();
         drop(app);
-        crate::plugin_installations::cleanup().unwrap();
+        crate::plugin_installations::cleanup(&roots).unwrap();
         assert!(root.exists(), "the worker still owns the old installation");
         std::fs::write(root.join("release"), "").unwrap();
         assert_eq!(
@@ -2774,21 +2841,12 @@ command = ["sh", "-c", "printf %s ${{HERDR_PANE_ID-unset}} > '{}'; sleep 1"]
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while installation.exists() {
-            crate::plugin_installations::cleanup().unwrap();
+            crate::plugin_installations::cleanup(&roots).unwrap();
             assert!(
                 std::time::Instant::now() < deadline,
                 "finished worker must release its installation"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        for (key, previous) in [
-            ("XDG_CONFIG_HOME", previous_config),
-            ("XDG_STATE_HOME", previous_state),
-        ] {
-            match previous {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
         }
         std::fs::remove_dir_all(base).unwrap();
     }
@@ -2952,10 +3010,7 @@ command = ["sh", "-c", "printf '%s\n%s\n%s' \"$HERDR_PLUGIN_ROOT\" \"$HERDR_PLUG
         assert_eq!(
             lines.next(),
             Some(
-                crate::config::config_dir()
-                    .join("plugins")
-                    .join("config")
-                    .join("example.action-paths")
+                super::env::plugin_config_dir(app.roots(), "example.action-paths")
                     .display()
                     .to_string()
                     .as_str()
@@ -2964,9 +3019,7 @@ command = ["sh", "-c", "printf '%s\n%s\n%s' \"$HERDR_PLUGIN_ROOT\" \"$HERDR_PLUG
         assert_eq!(
             lines.next(),
             Some(
-                crate::config::state_dir()
-                    .join("plugins")
-                    .join("example.action-paths")
+                super::env::plugin_state_dir(app.roots(), "example.action-paths")
                     .display()
                     .to_string()
                     .as_str()
