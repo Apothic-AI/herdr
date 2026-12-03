@@ -171,3 +171,42 @@ append an entry after landing a change. A few lines per entry, not an essay.
   runs), the plugin tests write into the user's real `~/.config/herdr-dev` when they do not pin a
   root, the unit-test binary can be killed by SIGPIPE after any test prints through the CLI
   macros, and the executable-replacement test flakes with `ETXTBSY` under parallel load.
+
+### 2026-12-03 — a restored pi lane carries its recorded role (swarm-4d6q)
+
+- **Problem:** after one reboot, 17 panes came back reading `mode:native`. Measured, not guessed: at
+  19:30:46Z the herdr server typed `pi --session <path>` into each restored pane's shell (the exact
+  lines are in `~/.zsh_history` at those timestamps); in a herdr pane `pi` is the operator's shell
+  function `pi() { pil "$@"; }`, so `pil` ran with no `--role`; `pil` finds a role only by deriving
+  the lane name from the herdr tab label, and a restored single-tab workspace's label is the bare
+  number `"1"`, which `pil` refuses to build an identity from. The result was a pi process with no
+  `PI_MODE` (18 of them measured), a session that still recorded `baseKey: worker`, and a footer
+  painted by the keeper that shows no mode at all — so nothing said anything.
+- **Change:** `agent_resume::plan_with_role` builds `pil --role <role> --session <path>` for
+  `herdr:pi` when a role is recorded for that exact session, and otherwise leaves the command
+  byte-for-byte as it was (`pi --session <path>`) plus a `tracing::warn!` naming the cwd and
+  session. `lane_role::LaneRoles` reads the record — `$XDG_STATE_HOME/pil/session-roles/<session
+  file name>.env`, written by `pil` at launch — and validates it against the only two words
+  `pil --role` accepts. `persist::restore` loads it once per restore (same lifetime as
+  `ParkedLanes`) and threads it through `AgentRestoreState`.
+- **Why this approach:** the resume command is the one place the role can travel intact, and it is
+  the contract rez already resumes with (`resumeArgv` in `src/apps/rez/agents.go`), so the restore
+  stops depending on a shell function and on a tab label that a restore is free to renumber. The key
+  is the session path, not the lane name, because the session is what a resume names and what herdr
+  persists; the name is exactly the thing that failed. Rejected: defaulting an absent role to
+  `worker` (it would label a leader lane a worker and convert "unknown" into a confident guess);
+  reading pi's recorded `baseKey` (it is a *selection* the incident proved can be stale, not
+  provenance); and having `pil` resolve the role itself with no role in the argv (it would satisfy
+  the behaviour but leave the launch line unable to say what it started, and the unit test could
+  only assert a boolean).
+- **Tested:** `cargo test --bin herdr -- pi_resume` and `-- persist::restore` green (24 restore
+  tests, 31 agent_resume/plan tests). The new assertions fail against the preceding code: reverting
+  the `herdr:pi` arm to `vec!["pi","--session",…]` makes
+  `pi_resume_carries_the_recorded_role_and_the_session_path` fail with `left: ["pi","--session",…]`,
+  `right: ["pil","--role","worker","--session",…]`. `pil --selftest` covers the record write and
+  restore; dialect note: the live pil change is in `home/.overlord/bin/pil`, mirrored with the
+  commit. Build/tests ran degraded-local (`ZIG=…/zig/0.16.0/zig`) because `cargo-remote-3000`'s
+  fly builder does not resolve (open operator ask); no toolchain change on the machine.
+- **If reverted:** restores go back to a roleless command that reaches `pil` only through the
+  operator's shell function, so any lane whose tab label is not a name — every restored single-tab
+  workspace — starts with no mode again, and the warning that names it disappears with the role.

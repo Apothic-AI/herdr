@@ -27,6 +27,9 @@ use super::{
 struct AgentRestoreState<'a> {
     enabled: bool,
     resumed_sessions: &'a mut HashSet<String>,
+    /// The lane roles pil recorded per session, read once per restore. Empty when
+    /// the fleet has no records, which keeps restore on its pre-existing command.
+    lane_roles: &'a crate::lane_role::LaneRoles,
 }
 
 struct PaneRestoreStartup<'a> {
@@ -46,7 +49,10 @@ struct RestoreRuntimeContext<'a> {
     /// rez's hibernation records, read once per restore. Empty when rez has no
     /// state on this machine, which is also what keeps a machine without rez on
     /// the pre-existing resume-everything behaviour.
-    parked_lanes: &'a ParkedLanes,
+    pub parked_lanes: &'a ParkedLanes,
+    /// pil's per-session role records, read once per restore so every pane's plan
+    /// carries the role its launcher recorded for that exact session.
+    lane_roles: &'a crate::lane_role::LaneRoles,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
     render_dirty: Arc<RenderSignal>,
@@ -298,12 +304,16 @@ fn restore_with_imports_and_failures(
     let mut terminal_runtimes = HashMap::new();
     let mut resumed_agent_sessions = HashSet::new();
     let mut failed_imports = 0;
+    // One read per restore, not one per pane: this is the same lifetime model as
+    // `parked_lanes`, and a restore can plan dozens of panes in one pass.
+    let lane_roles = crate::lane_role::LaneRoles::load();
     for (idx, ws_snap) in snapshot.workspaces.iter().enumerate() {
         let runtime_context = RestoreRuntimeContext {
             scrollback_limit_bytes,
             shell_config,
             resume_agents_on_restore,
             parked_lanes,
+            lane_roles: &lane_roles,
             events: events.clone(),
             render_notify: render_notify.clone(),
             render_dirty: render_dirty.clone(),
@@ -577,6 +587,7 @@ fn restore_tab(
             let mut agent_restore = AgentRestoreState {
                 enabled: runtime_context.resume_agents_on_restore,
                 resumed_sessions: resumed_agent_sessions,
+                lane_roles: runtime_context.lane_roles,
             };
             // A handoff-imported runtime still has its agent process, so it is
             // not parked whatever the record says; the record may simply not
@@ -892,8 +903,27 @@ fn pane_restore_startup<'a>(
     } else if let Some(resume) = reported_resume {
         Some(reported_resume_from_snapshot(resume).plan(cwd))
     } else {
-        session.and_then(|session| restore_plan_for_snapshot(session, true))
+        session.and_then(|session| {
+            restore_plan_for_snapshot(session, true, agent_restore.lane_roles)
+        })
     };
+    // A pi lane whose session has no recorded role starts with no mode: `pil` has
+    // nothing to set `PI_MODE` from, pi-modes activates nothing, and the status bar
+    // silently falls back to the resumed session's selection (swarm-4d6q). Say so at
+    // the moment the roleless command is built — the lane still starts, but it is now
+    // named in the log by cwd and session instead of being discovered by sighting.
+    if session.is_some_and(|session| session.agent == "pi") && restore_plan.is_some() {
+        let recorded = session
+            .and_then(|session| agent_restore.lane_roles.resolve(&session.value));
+        if recorded.is_none() {
+            tracing::warn!(
+                cwd = %cwd.display(),
+                session = session.map(|session| session.value.as_str()).unwrap_or(""),
+                records = %agent_restore.lane_roles.dir().display(),
+                "restoring a pi lane with no recorded role: it starts with no mode; relaunch it through `pil --role leader|worker` to record one"
+            );
+        }
+    }
     let has_native_agent_restore = restore_plan.is_some();
     // Reserve before spawning so later panes in the same restore pass cannot
     // launch the same native agent session. The caller rolls this reservation
@@ -948,12 +978,32 @@ fn reported_resume_from_snapshot(
 fn restore_plan_for_snapshot(
     session: &PaneAgentSessionSnapshot,
     resume_agents_on_restore: bool,
+    lane_roles: &crate::lane_role::LaneRoles,
 ) -> Option<crate::agent_resume::AgentResumePlan> {
     if !resume_agents_on_restore {
         return None;
     }
     let persisted = persisted_agent_session_from_snapshot(session)?;
-    crate::agent_resume::plan(&session.source, &session.agent, &persisted.session_ref)
+    // The role comes from the lane's recorded record for this exact session. An
+    // absent role is passed through as absent: `plan_with_role` then keeps the
+    // pre-existing roleless command instead of inventing a "worker".
+    let role = lane_roles.resolve(&session.value);
+    if let Some(role) = role.as_ref() {
+        tracing::debug!(
+            agent = %session.agent,
+            session = %session.value,
+            role = %role.role,
+            lane = role.lane.as_deref().unwrap_or("-"),
+            record = %role.record.display(),
+            "resuming with the role recorded for this session"
+        );
+    }
+    crate::agent_resume::plan_with_role(
+        &session.source,
+        &session.agent,
+        &persisted.session_ref,
+        role.as_ref().map(|role| role.role.as_str()),
+    )
 }
 
 fn persisted_agent_session_from_snapshot(
@@ -981,9 +1031,10 @@ fn restored_terminal_agent_session(
 fn take_restore_plan_for_snapshot(
     session: &PaneAgentSessionSnapshot,
     resume_agents_on_restore: bool,
+    lane_roles: &crate::lane_role::LaneRoles,
     resumed_agent_sessions: &mut HashSet<String>,
 ) -> Option<crate::agent_resume::AgentResumePlan> {
-    restore_plan_for_snapshot(session, resume_agents_on_restore)
+    restore_plan_for_snapshot(session, resume_agents_on_restore, lane_roles)
         .filter(|plan| resumed_agent_sessions.insert(plan.dedupe_key.clone()))
 }
 
@@ -1087,6 +1138,16 @@ mod tests {
             .join(name)
             .display()
             .to_string()
+    }
+
+    /// An empty role index: these tests are about plan selection, not roles.
+    fn empty_lane_roles() -> &'static crate::lane_role::LaneRoles {
+        static ROLES: std::sync::OnceLock<crate::lane_role::LaneRoles> = std::sync::OnceLock::new();
+        ROLES.get_or_init(|| {
+            crate::lane_role::LaneRoles::with_dir(
+                std::env::temp_dir().join("herdr-restore-no-recorded-roles"),
+            )
+        })
     }
 
     #[cfg(windows)]
@@ -1245,9 +1306,9 @@ mod tests {
             value: pi_session_path.clone(),
         };
 
-        assert!(restore_plan_for_snapshot(&session, false).is_none());
+        assert!(restore_plan_for_snapshot(&session, false, empty_lane_roles()).is_none());
         assert_eq!(
-            restore_plan_for_snapshot(&session, true).unwrap().argv,
+            restore_plan_for_snapshot(&session, true, empty_lane_roles()).unwrap().argv,
             vec!["pi", "--session", pi_session_path.as_str()]
         );
 
@@ -1257,7 +1318,57 @@ mod tests {
             kind: crate::agent_resume::AgentSessionRefKind::Path,
             value: test_session_path("claude-session"),
         };
-        assert!(restore_plan_for_snapshot(&unsupported_path, true).is_none());
+        assert!(restore_plan_for_snapshot(&unsupported_path, true, empty_lane_roles()).is_none());
+    }
+
+    /// The 2026-12-03 defect in one assertion: a restore must build the command
+    /// rez resumes with — role and session in the argv — from the role recorded for
+    /// that exact session. Before this, the plan was `pi --session <path>`, which
+    /// carried no role at all and reached `pil` through the operator's shell
+    /// function, where a restored bare-number tab label left it roleless.
+    #[test]
+    fn restore_plan_carries_the_role_recorded_for_the_session() {
+        let session_path = test_session_path("pi-session.jsonl");
+        let record_dir = std::env::temp_dir().join(format!(
+            "herdr-restore-role-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&record_dir).unwrap();
+        std::fs::write(
+            record_dir.join("pi-session.jsonl.env"),
+            "PI_MODE=worker PI_PROFILE=worker PI_MODE_CONFIRM_PROJECT=1 PI_LANE_NAME=model-fallback\n",
+        )
+        .unwrap();
+        let roles = crate::lane_role::LaneRoles::with_dir(&record_dir);
+        let session = super::super::snapshot::PaneAgentSessionSnapshot {
+            source: "herdr:pi".into(),
+            agent: "pi".into(),
+            kind: crate::agent_resume::AgentSessionRefKind::Path,
+            value: session_path.clone(),
+        };
+
+        let plan = restore_plan_for_snapshot(&session, true, &roles).expect("plan");
+        assert_eq!(
+            plan.argv,
+            vec!["pil", "--role", "worker", "--session", session_path.as_str()]
+        );
+
+        // No record for a different session: the command stays roleless rather than
+        // borrowing this session's role.
+        let other_path = test_session_path("other-session.jsonl");
+        let other = super::super::snapshot::PaneAgentSessionSnapshot {
+            value: other_path.clone(),
+            ..session
+        };
+        assert_eq!(
+            restore_plan_for_snapshot(&other, true, &roles).unwrap().argv,
+            vec!["pi", "--session", other_path.as_str()]
+        );
+        std::fs::remove_dir_all(&record_dir).unwrap();
     }
 
     #[test]
@@ -1271,16 +1382,16 @@ mod tests {
         };
         let mut resumed = HashSet::new();
 
-        assert!(take_restore_plan_for_snapshot(&session, false, &mut resumed).is_none());
+        assert!(take_restore_plan_for_snapshot(&session, false, empty_lane_roles(), &mut resumed).is_none());
         assert!(resumed.is_empty());
 
-        let first = take_restore_plan_for_snapshot(&session, true, &mut resumed)
+        let first = take_restore_plan_for_snapshot(&session, true, empty_lane_roles(), &mut resumed)
             .expect("first restore should get a plan");
         assert_eq!(
             first.argv,
             vec!["pi", "--session", pi_session_path.as_str()]
         );
-        assert!(take_restore_plan_for_snapshot(&session, true, &mut resumed).is_none());
+        assert!(take_restore_plan_for_snapshot(&session, true, empty_lane_roles(), &mut resumed).is_none());
     }
 
     #[test]
@@ -1299,6 +1410,7 @@ mod tests {
         let mut agent_restore = AgentRestoreState {
             enabled: true,
             resumed_sessions: &mut resumed,
+            lane_roles: empty_lane_roles(),
         };
 
         let startup = pane_restore_startup(
@@ -1331,6 +1443,7 @@ mod tests {
         let mut agent_restore = AgentRestoreState {
             enabled: true,
             resumed_sessions: &mut resumed,
+            lane_roles: empty_lane_roles(),
         };
 
         let first = pane_restore_startup(
@@ -1383,6 +1496,7 @@ mod tests {
         let mut agent_restore = AgentRestoreState {
             enabled: true,
             resumed_sessions: &mut resumed,
+            lane_roles: empty_lane_roles(),
         };
 
         let project_a = std::path::Path::new("/project-a");
@@ -1438,6 +1552,7 @@ mod tests {
         let mut disabled = AgentRestoreState {
             enabled: false,
             resumed_sessions: &mut resumed,
+            lane_roles: empty_lane_roles(),
         };
         let startup = pane_restore_startup(
             None,
@@ -1467,6 +1582,7 @@ mod tests {
         let mut agent_restore = AgentRestoreState {
             enabled: false,
             resumed_sessions: &mut resumed,
+            lane_roles: empty_lane_roles(),
         };
 
         let startup = pane_restore_startup(
@@ -1524,6 +1640,7 @@ mod tests {
         let mut agent_restore = AgentRestoreState {
             enabled: true,
             resumed_sessions: &mut resumed,
+            lane_roles: empty_lane_roles(),
         };
 
         let parked = lanes.parked(Some("alpha"), Some((session.kind, session.value.as_str())));
@@ -1583,8 +1700,8 @@ mod tests {
             value: test_session_path("pi-session.jsonl"),
         };
         let mut resumed = HashSet::new();
-        assert!(take_restore_plan_for_snapshot(&session, true, &mut resumed).is_some());
-        assert!(take_restore_plan_for_snapshot(&session, true, &mut resumed).is_none());
+        assert!(take_restore_plan_for_snapshot(&session, true, empty_lane_roles(), &mut resumed).is_some());
+        assert!(take_restore_plan_for_snapshot(&session, true, empty_lane_roles(), &mut resumed).is_none());
 
         assert!(restored_terminal_agent_session(Some(&session), true).is_none());
     }

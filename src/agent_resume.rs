@@ -197,6 +197,27 @@ pub fn session_ref_from_snapshot(
 }
 
 pub fn plan(source: &str, agent: &str, session_ref: &AgentSessionRef) -> Option<AgentResumePlan> {
+    plan_with_role(source, agent, session_ref, None)
+}
+
+/// Plan a resume that knows the lane's recorded role.
+///
+/// Only `herdr:pi` uses it: a pi lane in this fleet is started through `pil`, and
+/// `pil --role <role>` is what sets `PI_MODE` at startup. A resume command with no
+/// role reaches `pil` roleless, `pil` then needs the herdr tab label to find the
+/// role, and a restored single-tab workspace has a bare-number label — which is how
+/// 17 lanes came back as `mode:native` after the 2026-12-03 reboot (swarm-4d6q).
+///
+/// `role` is a role that was RECORDED for this session (see `crate::lane_role`).
+/// When it is absent or is not a word `pil --role` accepts, the command is built
+/// without a role rather than defaulted: an unknown provenance must stay unknown and
+/// be reported, not turned into a confident guess. Every other agent keeps its plan.
+pub fn plan_with_role(
+    source: &str,
+    agent: &str,
+    session_ref: &AgentSessionRef,
+    role: Option<&str>,
+) -> Option<AgentResumePlan> {
     if !is_official_agent_source(source, agent) {
         return None;
     }
@@ -232,7 +253,22 @@ pub fn plan(source: &str, agent: &str, session_ref: &AgentSessionRef) -> Option<
             ]
         }
         ("herdr:pi", "pi", AgentSessionRefKind::Path | AgentSessionRefKind::Id) => {
-            vec!["pi".into(), "--session".into(), session_ref.value.clone()]
+            crate::lane_role::normalize(role.unwrap_or_default()).map_or_else(
+                // No recorded role: keep the pre-existing command byte for byte. It
+                // still reaches `pil` through the shell function, which then has to
+                // derive the name — and says so loudly when it has no role to use.
+                || vec!["pi".into(), "--session".into(), session_ref.value.clone()],
+                // The contract rez resumes with: role and session in the command.
+                |role| {
+                    vec![
+                        "pil".into(),
+                        "--role".into(),
+                        role.into(),
+                        "--session".into(),
+                        session_ref.value.clone(),
+                    ]
+                },
+            )
         }
         ("herdr:omp", "omp", AgentSessionRefKind::Path | AgentSessionRefKind::Id) => {
             // omp resume is `-r, --resume=<value>` (ID prefix or path); it has no
@@ -376,9 +412,47 @@ mod tests {
         parts.iter().map(|part| part.to_string()).collect()
     }
 
+    /// The resume command for a pi lane carries the role the launcher recorded for
+    /// that session, in rez's exact shape: `pil --role <role> --session <path>`.
+    /// Asserted on the argv itself: a boolean "has a role" would pass for a command
+    /// that puts the role in the wrong place, or drops the session.
     #[test]
-    fn reported_resume_argv_requires_a_plain_command_name() {
-        assert!(validate_resume_argv(&argv(&[
+    fn pi_resume_carries_the_recorded_role_and_the_session_path() {
+        let session = absolute_test_path("pi-session.jsonl");
+        let session_ref = AgentSessionRef::path(&session).unwrap();
+
+        let worker = plan_with_role("herdr:pi", "pi", &session_ref, Some("worker")).unwrap();
+        assert_eq!(
+            worker.argv,
+            vec!["pil", "--role", "worker", "--session", session.as_str()]
+        );
+
+        let leader = plan_with_role("herdr:pi", "pi", &session_ref, Some(" leader ")).unwrap();
+        assert_eq!(
+            leader.argv,
+            vec!["pil", "--role", "leader", "--session", session.as_str()]
+        );
+    }
+
+    /// The hard rule of swarm-4d6q: an absent role is not a worker. Nothing here may
+    /// turn unknown provenance into a confident label, so each of these must produce
+    /// the pre-existing roleless command.
+    #[test]
+    fn pi_resume_never_invents_a_role() {
+        let session = absolute_test_path("pi-session.jsonl");
+        let session_ref = AgentSessionRef::path(&session).unwrap();
+        for role in [None, Some(""), Some(" "), Some("Manager"), Some("WORKER"), Some("native")] {
+            let plan = plan_with_role("herdr:pi", "pi", &session_ref, role).unwrap();
+            assert_eq!(
+                plan.argv,
+                vec!["pi", "--session", session.as_str()],
+                "{role:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reported_resume_argv_requires_a_plain_command_name() {        assert!(validate_resume_argv(&argv(&[
             "prime-agent",
             "--resume",
             "01a0de21",

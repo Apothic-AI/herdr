@@ -30,6 +30,7 @@ mod input;
 mod integration;
 mod ipc;
 mod kitty_graphics;
+mod lane_role;
 mod layout;
 mod liveness;
 mod logging;
