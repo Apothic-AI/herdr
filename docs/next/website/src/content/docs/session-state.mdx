@@ -85,6 +85,10 @@ Herdr resumes panes that reported a native session reference through a current o
 
 After a client attaches and provides terminal size and theme context, Herdr resumes eligible restored agent panes across workspaces and tabs without waiting for each pane to be focused.
 
+### Hibernated lanes are not resumed
+
+[`rez`](https://github.com/apothic-ai/rez) parks an idle lane by replacing its agent with a keeper and records the lane as `sleeping` under its state directory (`$REZ_STATE_DIR`, default `~/.local/state/rez/lanes`). Herdr reads those records during restore: a pane whose saved agent session belongs to a lane rez records as sleeping is not resumed. It keeps the screen it was saved with and boots without an agent, so the keeper rez attaches stays in charge and the park survives a Herdr restart or a reboot. Lanes that are awake resume as before, and a machine without rez state keeps the resume-everything behaviour.
+
 Native session restore requires these Herdr integration versions or newer:
 
 | Agent | Minimum Herdr integration version | Resume command |

@@ -14,6 +14,44 @@ append an entry after landing a change. A few lines per entry, not an essay.
 
 ## Entries
 
+## 2026-12-03 — a hibernated lane is not started on restore (swarm-zlcz)
+
+- **Problem:** session restore planned an agent resume for every pane carrying a persisted agent
+  session; the only gate was the global `session.resume_agents_on_restore`. A lane rez had
+  deliberately parked still carries that record — the keeper holds the pane, not the agent — so
+  the next herdr start started the agent again and undid the park. swarm-zlcz measured 27 of 41
+  lanes sleeping and a restart reviving all of them at once; the rez log after the 2026-12-02
+  reboot corroborates (lanes re-hibernated `idle 3600s` that rez had recorded sleeping at boot).
+- **Change:** new `src/hibernation.rs` reads rez's lane records (`$REZ_STATE_DIR`, else
+  `~/.local/state/rez`, then `lanes/*.json`) once per restore and indexes records with
+  `state: "sleeping"` by session path, session id and lane name. `restore()` and
+  `restore_handoff()` pass that index down; `pane_restore_startup` yields no resume plan for a
+  parked pane, which then keeps its saved screen instead of an agent. rez's keeper re-attaches and
+  paints its own `state=sleeping` banner with the suspend time, so the pane says why it is down.
+  A parked pane also drops the stale persisted agent session/name: the pane has no agent, so it
+  must not claim one. `waking` is not treated as parked (a wake is in flight and rez owns it);
+  handoff-imported panes are never gated (their agent process is live).
+- **Why this approach:** rez's record is the only durable statement that a lane is parked, and
+  herdr's own snapshot cannot tell "deliberately parked" from "agent present" because the keeper
+  holds the pane. Rejected: a global config flag (the fact is per lane, not per machine); a new
+  `AgentStatus` variant (a parked lane has no agent, and consumers would have to learn a state
+  to stay correct); matching on rez's `pane` id (records go stale — the daemon already logs
+  "record names pane w6B:p1, which no longer exists" — and restore remaps pane ids). The session
+  reference is authoritative when the pane has one, so an awake twin with the same lane name is
+  not mistaken for the sleeping lane; the name is only used when the pane has no session
+  reference at all. A missing, unreadable or malformed record means "not parked", so a machine
+  without rez keeps the pre-existing resume-everything behaviour.
+- **Tested:** unit tests in `hibernation.rs` (session-path/id/name match, awake and waking are
+  not parked, awake-twin mismatch, malformed/absent state fails open) and in `restore.rs` (a
+  parked pane gets no plan even with a reported resume, and keeps its history). Isolated e2e with
+  the dev binary: `XDG_CONFIG_HOME=/tmp/... herdr --session probe server` plus a pty client,
+  one pane pointing at a copy of a real session file. With no rez record the pane executes
+  `pi --session <file>`; with a `state: "sleeping"` record for that session the server logs
+  `leaving hibernated lane parked on restore: no agent process started` and the resume command
+  never appears in the pane.
+- **If reverted:** a herdr start revives every parked lane whose snapshot still carries an agent
+  session — the revive-all surge returns, and a reboot is the fastest way to hit it.
+
 ## 2026-12-03 — consume the Behold liveness snapshot for agent status (swarm-upov)
 
 - **Problem:** agent status came only from terminal tail pattern matching

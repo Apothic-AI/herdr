@@ -8,6 +8,7 @@ use tracing::{error, warn};
 
 use crate::detect::AgentState;
 use crate::events::AppEvent;
+use crate::hibernation::{ParkedLane, ParkedLanes};
 use crate::layout::{Node, PaneId, TileLayout};
 use crate::pane::{PaneLaunchEnv, PaneState};
 use crate::render_signal::RenderSignal;
@@ -33,12 +34,19 @@ struct PaneRestoreStartup<'a> {
     initial_history_ansi: Option<&'a str>,
     duplicate_agent_session: bool,
     reserved_agent_session: Option<String>,
+    /// Set when restore deliberately did not start the agent because rez has
+    /// the lane parked. Reported in the restore log, never written to the pane.
+    parked_lane: Option<ParkedLane>,
 }
 
 struct RestoreRuntimeContext<'a> {
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'a>,
     resume_agents_on_restore: bool,
+    /// rez's hibernation records, read once per restore. Empty when rez has no
+    /// state on this machine, which is also what keeps a machine without rez on
+    /// the pre-existing resume-everything behaviour.
+    parked_lanes: &'a ParkedLanes,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
     render_dirty: Arc<RenderSignal>,
@@ -77,6 +85,7 @@ pub fn restore(
     render_dirty: Arc<RenderSignal>,
 ) -> RestoredSession {
     let mut imported_panes = HashMap::new();
+    let parked_lanes = ParkedLanes::load();
     restore_with_imports(
         snapshot,
         history,
@@ -85,6 +94,7 @@ pub fn restore(
         scrollback_limit_bytes,
         crate::pane::PaneShellConfig::new(default_shell, shell_mode),
         resume_agents_on_restore,
+        &parked_lanes,
         &mut imported_panes,
         events,
         render_notify,
@@ -103,6 +113,7 @@ pub fn restore_handoff(
     render_notify: Arc<Notify>,
     render_dirty: Arc<RenderSignal>,
 ) -> std::io::Result<RestoredSession> {
+    let parked_lanes = ParkedLanes::load();
     restore_with_imports_strict(
         snapshot,
         None,
@@ -111,6 +122,7 @@ pub fn restore_handoff(
         scrollback_limit_bytes,
         crate::pane::PaneShellConfig::new(default_shell, shell_mode),
         true,
+        &parked_lanes,
         imports,
         events,
         render_notify,
@@ -194,6 +206,7 @@ fn restore_with_imports_strict(
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'_>,
     resume_agents_on_restore: bool,
+    parked_lanes: &ParkedLanes,
     imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
@@ -207,6 +220,7 @@ fn restore_with_imports_strict(
         scrollback_limit_bytes,
         shell_config,
         resume_agents_on_restore,
+        parked_lanes,
         imported_panes,
         events,
         render_notify,
@@ -234,6 +248,7 @@ fn restore_with_imports(
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'_>,
     resume_agents_on_restore: bool,
+    parked_lanes: &ParkedLanes,
     imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
@@ -247,6 +262,7 @@ fn restore_with_imports(
         scrollback_limit_bytes,
         shell_config,
         resume_agents_on_restore,
+        parked_lanes,
         imported_panes,
         events,
         render_notify,
@@ -263,6 +279,7 @@ fn restore_with_imports_and_failures(
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'_>,
     resume_agents_on_restore: bool,
+    parked_lanes: &ParkedLanes,
     imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
@@ -286,6 +303,7 @@ fn restore_with_imports_and_failures(
             scrollback_limit_bytes,
             shell_config,
             resume_agents_on_restore,
+            parked_lanes,
             events: events.clone(),
             render_notify: render_notify.clone(),
             render_dirty: render_dirty.clone(),
@@ -444,6 +462,7 @@ fn unavailable_restored_terminal(
     pane: Option<&super::snapshot::PaneSnapshot>,
     cwd: PathBuf,
     reason: String,
+    parked: bool,
 ) -> TerminalState {
     warn!(cwd = %cwd.display(), reason = %reason, "preserving unavailable restored pane");
     let mut terminal = TerminalState::new(TerminalId::alloc(), cwd);
@@ -451,6 +470,11 @@ fn unavailable_restored_terminal(
     if let Some(pane) = pane {
         terminal.manual_label = pane.label.clone();
         terminal.launch_argv = pane.launch_argv.clone();
+        // A parked lane is not running an agent; carrying its old session on
+        // the pane would claim one exists.
+        if parked {
+            return terminal;
+        }
         if let Some(session) = restored_terminal_agent_session(pane.agent_session.as_ref(), false) {
             terminal.set_persisted_agent_session(session);
         }
@@ -521,11 +545,18 @@ fn restore_tab(
         let cwd = saved_cwd;
         let has_import = old_id.is_some_and(|old_id| imported_panes.contains_key(old_id));
         if !has_import && !cwd.is_dir() {
+            let parked = runtime_context.parked_lanes.parked(
+                saved_pane.and_then(|pane| pane.agent_name.as_deref()),
+                saved_pane
+                    .and_then(|pane| pane.agent_session.as_ref())
+                    .map(|session| (session.kind, session.value.as_str())),
+            );
             let terminal = unavailable_restored_terminal(
                 saved_pane,
                 cwd,
                 "Saved directory is unavailable. Restore the directory and restart this session."
                     .into(),
+                parked.is_some(),
             );
             panes.insert(*id, PaneState::new(terminal.id.clone()));
             terminals.push(terminal);
@@ -547,19 +578,46 @@ fn restore_tab(
                 enabled: runtime_context.resume_agents_on_restore,
                 resumed_sessions: resumed_agent_sessions,
             };
-            pane_restore_startup(
+            // A handoff-imported runtime still has its agent process, so it is
+            // not parked whatever the record says; the record may simply not
+            // have caught up with the import yet.
+            let parked_lane = if has_import {
+                None
+            } else {
+                runtime_context.parked_lanes.parked(
+                    saved_agent_name.as_deref(),
+                    saved_agent_session.map(|session| (session.kind, session.value.as_str())),
+                )
+            };
+            let startup = pane_restore_startup(
                 saved_agent_session,
                 saved_agent_resume,
+                parked_lane,
                 &cwd,
                 saved_history,
                 &mut agent_restore,
-            )
+            );
+            if let Some(parked) = startup.parked_lane.as_ref() {
+                tracing::info!(
+                    lane = %parked.lane,
+                    state = %parked.state,
+                    suspended_at = parked.suspended_at.as_deref().unwrap_or(""),
+                    reason = parked.reason.as_deref().unwrap_or(""),
+                    record = %parked.record.display(),
+                    "leaving hibernated lane parked on restore: no agent process started"
+                );
+            }
+            startup
         };
+        let parked = startup.parked_lane.is_some();
         let restored_agent_resume = saved_agent_resume
-            .filter(|_| !startup.duplicate_agent_session)
+            .filter(|_| !startup.duplicate_agent_session && !parked)
             .map(reported_resume_from_snapshot);
-        let restored_agent_session =
-            restored_terminal_agent_session(saved_agent_session, startup.duplicate_agent_session);
+        let restored_agent_session = if parked {
+            None
+        } else {
+            restored_terminal_agent_session(saved_agent_session, startup.duplicate_agent_session)
+        };
         let initial_restore_agent = startup
             .restore_plan
             .as_ref()
@@ -753,6 +811,7 @@ fn restore_tab(
                     let terminal = unavailable_restored_terminal(
                         saved_pane, cwd,
                         format!("Could not start the saved shell: {e}. Fix the shell configuration and restart this session."),
+                        false,
                     );
                     panes.insert(*id, PaneState::new(terminal.id.clone()));
                     terminals.push(terminal);
@@ -813,15 +872,22 @@ fn restore_tab(
 fn pane_restore_startup<'a>(
     session: Option<&PaneAgentSessionSnapshot>,
     reported_resume: Option<&PaneAgentResumeSnapshot>,
+    parked_lane: Option<&ParkedLane>,
     cwd: &std::path::Path,
     history: Option<&'a PaneHistorySnapshot>,
     agent_restore: &mut AgentRestoreState<'_>,
 ) -> PaneRestoreStartup<'a> {
+    // A lane rez has parked is not started. Starting it would undo the park at
+    // the exact moment the pane comes back, which is what a reboot used to do
+    // to every sleeping lane at once (swarm-zlcz). The parked pane keeps the
+    // screen it was saved with; rez's keeper re-attaches and paints the parked
+    // state itself.
+    //
     // Native agent resume owns the conversation history. If a pane has a
     // resumable agent session and resume is enabled, do not replay saved pane
     // presentation history into that terminal, even when this pane is a
     // duplicate suppressed by session de-duplication.
-    let restore_plan = if !agent_restore.enabled {
+    let restore_plan = if parked_lane.is_some() || !agent_restore.enabled {
         None
     } else if let Some(resume) = reported_resume {
         Some(reported_resume_from_snapshot(resume).plan(cwd))
@@ -859,6 +925,7 @@ fn pane_restore_startup<'a>(
         },
         duplicate_agent_session,
         reserved_agent_session,
+        parked_lane: parked_lane.cloned(),
     }
 }
 
@@ -1237,6 +1304,7 @@ mod tests {
         let startup = pane_restore_startup(
             Some(&session),
             None,
+            None,
             std::path::Path::new("/a"),
             Some(&history),
             &mut agent_restore,
@@ -1268,12 +1336,14 @@ mod tests {
         let first = pane_restore_startup(
             Some(&session),
             None,
+            None,
             std::path::Path::new("/a"),
             Some(&history),
             &mut agent_restore,
         );
         let duplicate = pane_restore_startup(
             Some(&session),
+            None,
             None,
             std::path::Path::new("/a"),
             Some(&history),
@@ -1320,6 +1390,7 @@ mod tests {
         let startup = pane_restore_startup(
             Some(&session),
             Some(&resume),
+            None,
             project_a,
             Some(&history),
             &mut agent_restore,
@@ -1334,13 +1405,32 @@ mod tests {
             agent: "prime-agent".into(),
             argv: vec!["prime-agent".into(), "--continue".into()],
         };
-        let first = pane_restore_startup(None, Some(&custom), project_a, None, &mut agent_restore);
+        let first = pane_restore_startup(
+            None,
+            Some(&custom),
+            None,
+            project_a,
+            None,
+            &mut agent_restore,
+        );
         assert_eq!(first.restore_plan.unwrap().argv, custom.argv);
-        let other_project =
-            pane_restore_startup(None, Some(&custom), project_b, None, &mut agent_restore);
+        let other_project = pane_restore_startup(
+            None,
+            Some(&custom),
+            None,
+            project_b,
+            None,
+            &mut agent_restore,
+        );
         assert!(other_project.restore_plan.is_some());
-        let duplicate =
-            pane_restore_startup(None, Some(&custom), project_a, None, &mut agent_restore);
+        let duplicate = pane_restore_startup(
+            None,
+            Some(&custom),
+            None,
+            project_a,
+            None,
+            &mut agent_restore,
+        );
         assert!(duplicate.restore_plan.is_none());
         assert!(duplicate.duplicate_agent_session);
 
@@ -1352,6 +1442,7 @@ mod tests {
         let startup = pane_restore_startup(
             None,
             Some(&custom),
+            None,
             project_a,
             Some(&history),
             &mut disabled,
@@ -1381,6 +1472,7 @@ mod tests {
         let startup = pane_restore_startup(
             Some(&session),
             None,
+            None,
             std::path::Path::new("/a"),
             Some(&history),
             &mut agent_restore,
@@ -1390,6 +1482,80 @@ mod tests {
         assert_eq!(startup.initial_history_ansi, Some("RESTORED_HISTORY\r\n"));
         assert!(!startup.duplicate_agent_session);
         assert!(resumed.is_empty());
+    }
+
+    #[test]
+    fn pane_restore_startup_leaves_a_rez_parked_lane_parked() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-restore-parked-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session_path = test_session_path("pi-session.jsonl");
+        std::fs::write(
+            dir.join("alpha.json"),
+            format!(
+                r#"{{"lane":"alpha","state":"sleeping","session_path":"{session_path}","suspended_at":"2026-12-01T16:20:35.655Z","reason":"idle 3600s (default)"}}"#
+            ),
+        )
+        .unwrap();
+        let lanes = crate::hibernation::ParkedLanes::load_from(&dir);
+
+        let session = super::super::snapshot::PaneAgentSessionSnapshot {
+            source: "herdr:pi".into(),
+            agent: "pi".into(),
+            kind: crate::agent_resume::AgentSessionRefKind::Path,
+            value: session_path,
+        };
+        let resume = super::super::snapshot::PaneAgentResumeSnapshot {
+            source: "herdr:pi".into(),
+            agent: "pi".into(),
+            argv: vec!["pi".into(), "--continue".into()],
+        };
+        let history = super::super::snapshot::PaneHistorySnapshot {
+            ansi: "RESTORED_HISTORY\r\n".into(),
+            lines: 1,
+        };
+        let mut resumed = HashSet::new();
+        let mut agent_restore = AgentRestoreState {
+            enabled: true,
+            resumed_sessions: &mut resumed,
+        };
+
+        let parked = lanes.parked(Some("alpha"), Some((session.kind, session.value.as_str())));
+        assert!(
+            parked.is_some(),
+            "the sleeping record matches the saved session"
+        );
+
+        let startup = pane_restore_startup(
+            Some(&session),
+            Some(&resume),
+            parked,
+            std::path::Path::new("/a"),
+            Some(&history),
+            &mut agent_restore,
+        );
+
+        assert!(
+            startup.restore_plan.is_none(),
+            "a parked lane must not start its agent, reported resume or not"
+        );
+        assert_eq!(
+            startup.initial_history_ansi,
+            Some("RESTORED_HISTORY\r\n"),
+            "the parked pane replays the screen it was saved with"
+        );
+        assert!(startup.parked_lane.is_some());
+        assert!(
+            resumed.is_empty(),
+            "a parked lane reserves no agent session"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
