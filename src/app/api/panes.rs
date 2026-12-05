@@ -213,6 +213,11 @@ impl App {
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&target.pane_id) else {
             return pane_not_found(id, &target.pane_id);
         };
+        // Opening the focused pane's scrollback in an editor moves terminal text
+        // out of the pane, so it is a content door.
+        if let Some(error) = self.content_withheld_error(&id, ws_idx, pane_id) {
+            return error;
+        }
         let is_focused = self.state.active == Some(ws_idx)
             && self
                 .state
@@ -248,6 +253,10 @@ impl App {
                 format!("pane not found: {}", params.pane_id),
             ));
         };
+        // Selection text is terminal content by another name.
+        if let Some((code, message)) = self.content_withheld(ws_idx, pane_id) {
+            return Err((code, message));
+        }
         let before = runtime.content_seq();
         if params
             .content_revision
@@ -420,6 +429,10 @@ impl App {
         };
         const MAX_QUERY_BYTES: usize = 4096;
         const MAX_RETURNED_MATCHES: usize = 1024;
+        // Copy search answers with the pane's own text, so it is a content door.
+        if let Some(error) = self.content_withheld_error(&id, ws_idx, pane_id) {
+            return error;
+        }
         if params.query.len() > MAX_QUERY_BYTES {
             return encode_error(id, "query_too_large", "copy search query is too large");
         }
@@ -1527,6 +1540,12 @@ impl App {
         else {
             return pane_not_found(id, &params.pane_id);
         };
+        // `pane.read` is a content door, and it is also what `herdr api wait`
+        // polls: the operator's content policy is consulted before the terminal
+        // is touched (swarm-emdo).
+        if let Some(error) = self.content_withheld_error(&id, ws_idx, pane_id) {
+            return error;
+        }
         let snapshot = crate::app::api_helpers::read_terminal_snapshot(
             pane,
             params.source,
@@ -1857,6 +1876,28 @@ impl App {
         }
         if !terminal.metadata_report_sequence_is_fresh(&source, params.seq) {
             return encode_success(id, ResponseResult::Ok {});
+        }
+        // A clear is scoped to the reporting source, so a clear from a source that
+        // does not own the visible binding used to remove nothing and still answer
+        // `ok` — a caller could not tell "cleared" from "cleared nothing" and kept
+        // publishing what it believed it had released (swarm-8ati). Refuse the whole
+        // report instead and name the source that does own it.
+        if params.clear_display_agent {
+            let now = std::time::Instant::now();
+            if !terminal.display_agent_binding_is_visible(&source, now) {
+                let owner = terminal
+                    .display_agent_binding_owner(now)
+                    .map(str::to_string);
+                let message = match owner {
+                    Some(owner) => format!(
+                        "display agent is owned by source \"{owner}\"; source \"{source}\" cleared nothing and no metadata was applied"
+                    ),
+                    None => format!(
+                        "no display agent is set on this pane; source \"{source}\" cleared nothing and no metadata was applied"
+                    ),
+                };
+                return encode_error(id, "display_agent_cleared_nothing", message);
+            }
         }
         let metadata_agent = crate::terminal::TerminalState::metadata_report_agent(
             &source,
@@ -2479,6 +2520,117 @@ mod tests {
     fn metadata_error_code(response: &str) -> String {
         let response: ErrorResponse = serde_json::from_str(response).unwrap();
         response.error.code
+    }
+
+    fn effective_display_agent(app: &crate::app::App, pane_id: &str) -> Option<String> {
+        let (_, internal_pane_id) = app.parse_pane_id(pane_id).unwrap();
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(internal_pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        app.state.terminals[&terminal_id].effective_display_agent()
+    }
+
+    fn display_agent_report(
+        pane_id: &str,
+        source: &str,
+        display_agent: Option<&str>,
+    ) -> PaneReportMetadataParams {
+        let mut params = metadata_params(pane_id.to_string());
+        params.source = source.into();
+        params.title = None;
+        params.display_agent = display_agent.map(str::to_string);
+        params.clear_display_agent = display_agent.is_none();
+        params
+    }
+
+    /// The control pair measured on the live fleet: a clear from a source that does
+    /// not own the binding used to answer `ok` while the binding survived.
+    #[test]
+    fn pane_clear_display_agent_refuses_a_clear_that_clears_nothing() {
+        let (mut app, pane_id) = app_with_test_workspace();
+
+        let publish = display_agent_report(&pane_id, "probe:test-a", Some("swarm-probe"));
+        let response = app.handle_pane_report_metadata("publish".into(), publish);
+        let published: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(published.result, ResponseResult::Ok {});
+        assert_eq!(
+            effective_display_agent(&app, &pane_id).as_deref(),
+            Some("swarm-probe")
+        );
+
+        let foreign_clear = display_agent_report(&pane_id, "fleet:bd", None);
+        let response = app.handle_pane_report_metadata("foreign-clear".into(), foreign_clear);
+        let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "display_agent_cleared_nothing");
+        assert!(
+            error.error.message.contains("probe:test-a"),
+            "message must name the owner: {}",
+            error.error.message
+        );
+        assert!(
+            error.error.message.contains("fleet:bd"),
+            "message must name the requesting source: {}",
+            error.error.message
+        );
+        assert_eq!(
+            effective_display_agent(&app, &pane_id).as_deref(),
+            Some("swarm-probe"),
+            "a refused clear must not touch the binding"
+        );
+
+        let own_clear = display_agent_report(&pane_id, "probe:test-a", None);
+        let response = app.handle_pane_report_metadata("own-clear".into(), own_clear);
+        let cleared: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(cleared.result, ResponseResult::Ok {});
+        assert_eq!(effective_display_agent(&app, &pane_id), None);
+
+        let repeat_clear = display_agent_report(&pane_id, "probe:test-a", None);
+        let response = app.handle_pane_report_metadata("repeat-clear".into(), repeat_clear);
+        let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "display_agent_cleared_nothing");
+        assert!(
+            error.error.message.contains("no display agent is set"),
+            "message must say nothing is set: {}",
+            error.error.message
+        );
+    }
+
+    /// A refused clear rejects the whole report, so a title in the same request is
+    /// not half-applied behind an error response.
+    #[test]
+    fn pane_clear_display_agent_refusal_applies_no_other_field() {
+        let (mut app, pane_id) = app_with_test_workspace();
+
+        let publish = display_agent_report(&pane_id, "probe:test-a", Some("swarm-probe"));
+        let response = app.handle_pane_report_metadata("publish".into(), publish);
+        let _: SuccessResponse = serde_json::from_str(&response).unwrap();
+
+        let mut mixed = metadata_params(pane_id.clone());
+        mixed.source = "fleet:bd".into();
+        mixed.title = Some("released".into());
+        mixed.display_agent = None;
+        mixed.clear_display_agent = true;
+        let response = app.handle_pane_report_metadata("mixed".into(), mixed);
+        assert_eq!(
+            metadata_error_code(&response),
+            "display_agent_cleared_nothing"
+        );
+
+        let (_, internal_pane_id) = app.parse_pane_id(&pane_id).unwrap();
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(internal_pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let terminal = &app.state.terminals[&terminal_id];
+        assert_eq!(terminal.effective_title(), None);
+        assert_eq!(
+            terminal.effective_display_agent().as_deref(),
+            Some("swarm-probe")
+        );
+        assert!(!terminal.agent_metadata.contains_key("fleet:bd"));
     }
 
     #[tokio::test]

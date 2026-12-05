@@ -32,6 +32,14 @@ herdr --default-config > ~/.config/herdr/config.toml
 
 If a config value is invalid, Herdr falls back to a safe default and shows a startup warning.
 
+One setting lives beside `config.toml` in its own file, because it fails closed: the
+content policy at `content-policy.json` in the same directory decides which panes may have
+terminal text read out of them over the API. Manage it with `herdr policy` (see
+[CLI reference](/docs/cli-reference/#content-policy)). There is no compiled-in list of
+held ids — a hold is always a local decision, because workspace ids restart at `w1` per
+install. Hand-editing is supported, and an unparsable file refuses every content read
+until it is fixed rather than decaying into no policy.
+
 Herdr shows first-run setup when `onboarding` is missing or true. Continuing from onboarding writes `onboarding = false` and opens settings on the integrations tab. Set `onboarding = false` to skip that flow after setup.
 
 ```toml

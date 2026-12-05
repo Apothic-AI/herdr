@@ -302,6 +302,30 @@ impl TerminalState {
             .display_agent
     }
 
+    /// The source whose `display_agent` binding the pane is currently showing.
+    ///
+    /// Same selection rule as `newest_metadata_display_agent`, so a caller told
+    /// "owned by <source>" can retry the clear with that source and have it take
+    /// effect. `None` means no valid binding is visible at all.
+    pub(crate) fn display_agent_binding_owner(&self, now: Instant) -> Option<&str> {
+        self.valid_agent_metadata(now, true)
+            .filter(|metadata| metadata.display_agent.is_some())
+            .max_by_key(|metadata| metadata.display_agent_reported_at)
+            .map(|metadata| metadata.source.as_str())
+    }
+
+    /// Whether `source` holds a display-agent binding this pane is currently
+    /// showing, i.e. whether a `clear_display_agent` report from it would remove
+    /// something visible. An entry that is expired, guarded out, or holds no
+    /// display agent is not visible, so clearing it changes nothing on screen.
+    pub(crate) fn display_agent_binding_is_visible(&self, source: &str, now: Instant) -> bool {
+        self.agent_metadata.get(source).is_some_and(|metadata| {
+            metadata.display_agent.is_some()
+                && !self.agent_metadata_is_expired(metadata, now)
+                && self.agent_metadata_matches_guards(metadata)
+        })
+    }
+
     pub fn effective_presentation(&self) -> EffectivePresentation {
         self.effective_presentation_for_state_at(self.state, Instant::now())
     }

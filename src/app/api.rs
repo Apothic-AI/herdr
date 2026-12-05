@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 mod agent_view;
 mod agents;
+mod content_policy;
 mod env;
 mod integrations;
 mod layouts;

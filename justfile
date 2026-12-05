@@ -4,8 +4,11 @@ set windows-shell := ["cmd.exe", "/d", "/s", "/c"]
 python := if os() == "windows" { "python" } else { "python3" }
 
 # Run tests
+# --no-fail-fast: nextest cancels the run on the first failure by default (measured:
+# 196 of 4185 executed), which makes a partial suite read as a small problem
+# (swarm-thtz). The gate must run everything before it reports.
 test:
-    cargo nextest run --locked --status-level fail --final-status-level fail --failure-output final --success-output never
+    cargo nextest run --locked --no-fail-fast --status-level fail --final-status-level fail --failure-output final --success-output never
     just maintenance-test
     just ui-hot-path-architecture-test
     just integration-assets-test
@@ -46,7 +49,7 @@ ci filter='all()': lint
 
 # Keep the test build independently configurable from clippy in CI.
 ci-tests filter='all()':
-    cargo nextest run --locked -E "{{filter}}" --status-level fail --final-status-level slow --failure-output final --success-output never
+    cargo nextest run --locked --no-fail-fast -E "{{filter}}" --status-level fail --final-status-level slow --failure-output final --success-output never
     just maintenance-test
     just ui-hot-path-architecture-test
     just integration-assets-test

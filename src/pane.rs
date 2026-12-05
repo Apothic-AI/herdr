@@ -3689,6 +3689,21 @@ impl PaneRuntime {
         }
     }
 
+    /// Confirm the pane's terminal is being read by an interactive agent before a
+    /// prompt is written into it. A booting harness or a shell leaves the pty in
+    /// canonical mode with echo on, where a prompt is rendered by the kernel and
+    /// never reaches the agent (swarm-bykl).
+    pub(crate) fn validate_agent_input(&self) -> std::io::Result<()> {
+        match &self.io {
+            #[cfg(unix)]
+            PaneRuntimeIo::Actor(actor) => actor.validate_agent_input(),
+            #[cfg(windows)]
+            PaneRuntimeIo::Actor(_) => Ok(()),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { .. } => Ok(()),
+        }
+    }
+
     pub fn queue_user_input_submission(
         &self,
         text: Bytes,

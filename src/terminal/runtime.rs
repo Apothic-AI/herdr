@@ -482,6 +482,12 @@ impl TerminalRuntime {
         self.0.validate_input_submission(bytes)
     }
 
+    /// Refuse an agent submission when the pane's line discipline says no interactive
+    /// agent is reading it (a shell, or a harness still booting, echoes such input).
+    pub(crate) fn validate_agent_input(&self) -> std::io::Result<()> {
+        self.0.validate_agent_input()
+    }
+
     pub fn queue_user_input_submission(
         &self,
         text: Bytes,

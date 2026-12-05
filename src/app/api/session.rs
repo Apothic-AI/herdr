@@ -67,11 +67,40 @@ impl App {
             focused_workspace_id,
             focused_tab_id,
             focused_pane_id,
+            content_policy: self.content_policy_info(),
             workspaces,
             tabs,
             panes,
             layouts,
             agents: self.collect_agent_infos(),
+        }
+    }
+
+    /// The operator's content policy as the snapshot publishes it.
+    ///
+    /// Published on every snapshot, held or not, so a consumer can tell a server that
+    /// enforces a policy (and derive its own holds from it) from one too old to have
+    /// the concept. An unreadable policy is published with its error and empty lists:
+    /// the server refuses every content read in that state, and a consumer must read
+    /// empty-plus-error as "unknown", never as "nothing is held".
+    pub(crate) fn content_policy_info(&self) -> crate::api::schema::ContentPolicyInfo {
+        use crate::content_policy::ContentPolicy;
+
+        match ContentPolicy::load(self.roots().config()) {
+            Ok(policy) => crate::api::schema::ContentPolicyInfo {
+                withheld_workspaces: policy.withheld_workspaces.iter().cloned().collect(),
+                withheld_tabs: policy.withheld_tabs.iter().cloned().collect(),
+                withheld_panes: policy.withheld_panes.iter().cloned().collect(),
+                source: policy.source.describe(),
+                load_error: None,
+            },
+            Err(err) => crate::api::schema::ContentPolicyInfo {
+                withheld_workspaces: Vec::new(),
+                withheld_tabs: Vec::new(),
+                withheld_panes: Vec::new(),
+                source: format!("refused:{}: {err}", err.path().display()),
+                load_error: Some(err.to_string()),
+            },
         }
     }
 }

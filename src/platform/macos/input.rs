@@ -21,6 +21,11 @@ impl PtyInputGuard {
         })?;
         validate_pty_submission(master.as_raw_fd(), bytes, &[])
     }
+
+    /// Refuse an agent submission aimed at a pty no interactive agent is reading.
+    pub(crate) fn validate_agent_input(&self) -> std::io::Result<()> {
+        crate::platform::unix_common::validate_agent_input(self.0.upgrade().as_deref())
+    }
 }
 
 /// Validate encoded input against the terminal mode sampled at admission.

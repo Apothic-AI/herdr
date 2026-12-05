@@ -111,6 +111,10 @@ impl PtyIoActorHandle {
         self.input_guard.validate(bytes)
     }
 
+    pub(crate) fn validate_agent_input(&self) -> std::io::Result<()> {
+        self.input_guard.validate_agent_input()
+    }
+
     pub(crate) fn try_write_user_input(
         &self,
         bytes: Bytes,

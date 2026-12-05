@@ -6921,6 +6921,46 @@
           ],
           "type": "string"
         },
+        "ContentPolicyInfo": {
+          "description": "The operator's content policy, as `herdr api snapshot` publishes it.\n\nThis is the transport's own answer to \"which panes may have their terminal text\nread through the API\", and it is published so that a consumer does not keep a\nparallel list that can drift from the one actually enforced here (swarm-emdo).\n`source` says which of three states the server is in: `file:<path>` (configured,\npossibly holding nothing), `missing:<path>` (no policy configured here -- a consumer\nshould keep its own hold), or `unpublished` in a document that carried no block at all.\n\n`load_error` is set when the policy file exists and cannot be read or parsed. In\nthat state *every* content read is refused, so a consumer must treat the empty\nlists as \"unknown\", not as \"nothing is held\".",
+          "properties": {
+            "load_error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "source": {
+              "description": "`file:<absolute path>` when the policy file is authoritative,\n`missing:<absolute path>` when no policy file exists, or `refused:<path>: <error>`\nwhen the file cannot be read (in which case every content read is refused).",
+              "type": "string"
+            },
+            "withheld_panes": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "withheld_tabs": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "withheld_workspaces": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "withheld_workspaces",
+            "withheld_tabs",
+            "withheld_panes",
+            "source"
+          ],
+          "type": "object"
+        },
         "EventData": {
           "oneOf": [
             {
@@ -10644,6 +10684,16 @@
                 "$ref": "#/schemas/success_response/$defs/AgentInfo"
               },
               "type": "array"
+            },
+            "content_policy": {
+              "$ref": "#/schemas/success_response/$defs/ContentPolicyInfo",
+              "default": {
+                "source": "unpublished",
+                "withheld_panes": [],
+                "withheld_tabs": [],
+                "withheld_workspaces": []
+              },
+              "description": "Which content reads this server refuses, and where that policy came from.\n\nAlways published, including when nothing is held: a consumer has to be able to\ntell \"this herdr enforces a policy\" from \"this herdr predates the policy\",\nbecause only the first lets it derive its own holds from this document."
             },
             "focused_pane_id": {
               "type": [

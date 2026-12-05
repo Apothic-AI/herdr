@@ -223,7 +223,13 @@ fn agent_start_command_works() {
     fs::write(
         &fake_pi,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}'\nexport HERDR_AGENT=pi\n'{1}' pane report-agent \"$HERDR_PANE_ID\" --source custom:fake-pi --agent pi --state idle >/dev/null\nwhile IFS= read -r prompt; do\n  case \"$prompt\" in\n    \"do not transition\") continue ;;\n    \"done churn\")\n      '{1}' pane report-agent \"$HERDR_PANE_ID\" --source custom:fake-pi --agent pi --state done >/dev/null\n      '{1}' pane report-agent \"$HERDR_PANE_ID\" --source custom:fake-pi --agent pi --state idle >/dev/null\n      continue\n      ;;\n    \"session churn\")\n      '{1}' pane report-agent-session \"$HERDR_PANE_ID\" --source custom:fake-pi --agent pi --agent-session-id replacement >/dev/null\n      continue\n      ;;\n    \"block after submit\")\n      '{1}' pane report-agent \"$HERDR_PANE_ID\" --source custom:fake-pi --agent pi --state blocked >/dev/null\n      continue\n      ;;\n  esac\n  '{1}' pane report-agent \"$HERDR_PANE_ID\" --source custom:fake-pi --agent pi --state working >/dev/null\n  '{1}' pane report-agent \"$HERDR_PANE_ID\" --source custom:fake-pi --agent pi --state idle >/dev/null\n  printf '%s\\n' \"$prompt\" >> '{2}'\ndone\n",
+            // A fake agent must take the keyboard the way every supported agent TUI does: herdr
+            // refuses a prompt to a pane whose pty is still in canonical/echo mode, because such a
+            // write is echoed by the kernel and never read by the agent (swarm-bykl). `stty raw
+            // -echo` puts the pty in the state a TUI leaves it in; bash's `read -n 1` returns an
+            // empty string for the Enter byte that submits a prompt, so an empty read is the end
+            // of a prompt in raw mode.
+            "#!/bin/bash\nprintf '%s\\n' \"$@\" > '{0}'\nexport HERDR_AGENT=pi\nstty raw -echo\n'{1}' pane report-agent \"$HERDR_PANE_ID\" --source custom:fake-pi --agent pi --state idle >/dev/null\nprompt=\"\"\nwhile IFS= read -r -n 1 ch; do\n  if [ -z \"$ch\" ]; then\n    case \"$prompt\" in\n      \"do not transition\") ;;\n      \"done churn\")\n        '{1}' pane report-agent \"$HERDR_PANE_ID\" --source custom:fake-pi --agent pi --state done >/dev/null\n        '{1}' pane report-agent \"$HERDR_PANE_ID\" --source custom:fake-pi --agent pi --state idle >/dev/null\n        ;;\n      \"session churn\")\n        '{1}' pane report-agent-session \"$HERDR_PANE_ID\" --source custom:fake-pi --agent pi --agent-session-id replacement >/dev/null\n        ;;\n      \"block after submit\")\n        '{1}' pane report-agent \"$HERDR_PANE_ID\" --source custom:fake-pi --agent pi --state blocked >/dev/null\n        ;;\n      *)\n        '{1}' pane report-agent \"$HERDR_PANE_ID\" --source custom:fake-pi --agent pi --state working >/dev/null\n        '{1}' pane report-agent \"$HERDR_PANE_ID\" --source custom:fake-pi --agent pi --state idle >/dev/null\n        printf '%s\\n' \"$prompt\" >> '{2}'\n        ;;\n    esac\n    prompt=\"\"\n  else\n    prompt+=\"$ch\"\n  fi\ndone\n",
             captured_args.display(),
             env!("CARGO_BIN_EXE_herdr"),
             captured_prompts.display(),
@@ -231,6 +237,12 @@ fn agent_start_command_works() {
     )
     .unwrap();
     fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o755)).unwrap();
+    // This test's PATH contains only `bin`, so the fixture's `stty` must live there too.
+    let stty = ["/bin/stty", "/usr/bin/stty"]
+        .into_iter()
+        .find(|candidate| std::path::Path::new(candidate).exists())
+        .expect("stty is part of the test environment");
+    fs::copy(stty, bin.join("stty")).unwrap();
 
     let herdr = spawn_herdr_with_path(&config_home, &runtime_dir, &socket_path, Some(&bin));
     wait_for_socket(&socket_path, Duration::from_secs(5));

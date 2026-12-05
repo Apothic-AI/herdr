@@ -20,6 +20,44 @@ pub(super) fn unique_test_dir() -> PathBuf {
     PathBuf::from(format!("/tmp/hcli-{}-{nanos}", std::process::id()))
 }
 
+/// Every environment variable `herdr integration ...` honours *before* `$HOME`
+/// when it decides where an agent's config lives (`src/integration/env.rs`).
+///
+/// A test that pins HOME to a temp dir is not isolated while the shell that
+/// starts it exports one of these. Measured 2026-12-04 (swarm-thtz): the two
+/// standing `cases::sessions::integration_*` failures at trunk tip were caused
+/// by nothing but the lane's own `PI_CODING_AGENT_DIR` — 1 passed / 2 failed
+/// with it set, 3 passed with it unset — and `herdr integration install pi`
+/// inside the test was writing the developer's real extension directory.
+pub(super) const AGENT_CONFIG_ROOT_ENV_VARS: &[&str] = &[
+    "PI_CODING_AGENT_DIR",
+    "PI_CONFIG_DIR",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "KIMI_CODE_HOME",
+    "COPILOT_HOME",
+    "QODER_CONFIG_DIR",
+    "QWEN_HOME",
+    "CURSOR_CONFIG_DIR",
+    "ANTIGRAVITY_CLI_CONFIG_DIR",
+    "GROK_CONFIG_DIR",
+    "GROK_HOME",
+    "HERMES_HOME",
+    "OPENCODE_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+];
+
+/// `herdr` for a test that pins HOME: the pinned HOME decides where integration
+/// files land, never the environment of the shell that started the test.
+pub(super) fn isolated_cli_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_herdr"));
+    for key in AGENT_CONFIG_ROOT_ENV_VARS {
+        command.env_remove(key);
+    }
+    command
+}
+
 pub(super) fn managed_github_plugin_dir(config_home: &Path) -> PathBuf {
     config_home
         .join("herdr-dev")

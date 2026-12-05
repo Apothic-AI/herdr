@@ -638,6 +638,103 @@ fn pane_agent_reports_accept_options_before_pane() {
 }
 
 #[test]
+fn clearing_a_display_agent_from_a_foreign_source_fails_and_names_the_owner() {
+    // The fleet measured this control pair on a live pane: publish from probe:test-a,
+    // clear from fleet:bd -> exit 0 and the binding survived. The scoping is right;
+    // the silent success is not (swarm-8ati).
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let socket_path = runtime_dir.join("herdr.sock");
+
+    let herdr = spawn_herdr(&config_home, &runtime_dir, &socket_path);
+    wait_for_socket(&socket_path, Duration::from_secs(5));
+
+    let created = send_request(
+        &socket_path,
+        &format!(
+            r#"{{"id":"req_clear_display_1","method":"workspace.create","params":{{"cwd":"{}","focus":true}}}}"#,
+            base.display()
+        ),
+    );
+    let pane_id = created["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let published = run_cli(
+        &socket_path,
+        &[
+            "pane",
+            "report-metadata",
+            "--source=probe:test-a",
+            "--display-agent=swarm-probe",
+            &pane_id,
+        ],
+    );
+    assert!(
+        published.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&published.stderr)
+    );
+
+    let foreign = run_cli(
+        &socket_path,
+        &[
+            "pane",
+            "report-metadata",
+            "--source=fleet:bd",
+            "--clear-display-agent",
+            &pane_id,
+        ],
+    );
+    assert_eq!(
+        foreign.status.code(),
+        Some(1),
+        "a clear that cleared nothing must not exit 0\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&foreign.stdout),
+        String::from_utf8_lossy(&foreign.stderr)
+    );
+    let error: serde_json::Value = serde_json::from_slice(&foreign.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "display_agent_cleared_nothing");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("probe:test-a"), "message: {message}");
+    assert!(message.contains("fleet:bd"), "message: {message}");
+
+    let pane = run_cli_json(&socket_path, &["pane", "get", &pane_id]);
+    assert_eq!(pane["result"]["pane"]["display_agent"], "swarm-probe");
+
+    let owner_clear = run_cli(
+        &socket_path,
+        &[
+            "pane",
+            "report-metadata",
+            "--source=probe:test-a",
+            "--clear-display-agent",
+            &pane_id,
+        ],
+    );
+    assert!(
+        owner_clear.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&owner_clear.stderr)
+    );
+    assert!(
+        owner_clear.stdout.is_empty(),
+        "stdout: {}",
+        String::from_utf8_lossy(&owner_clear.stdout)
+    );
+
+    let pane = run_cli_json(&socket_path, &["pane", "get", &pane_id]);
+    assert!(
+        pane["result"]["pane"].get("display_agent").is_none(),
+        "pane: {pane}"
+    );
+
+    cleanup_spawned_herdr(herdr, base);
+}
+
+#[test]
 fn pane_read_rejects_invalid_value_with_usage_error() {
     // Invalid option values fail as CLI usage errors before any server
     // contact: exit 2 with the plain parser message, not the old

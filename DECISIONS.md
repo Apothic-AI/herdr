@@ -14,6 +14,212 @@ append an entry after landing a change. A few lines per entry, not an essay.
 
 ## Entries
 
+## 2026-12-04 — a key press is refused while no agent has taken the terminal (swarm-xg9u)
+
+- **Problem:** `agent prompt` learned to preflight the pty's line discipline (swarm-bykl, above);
+  the send-keys door did not. The bead that tracked the remainder recommended leaving it, on the
+  premise that herdr already refused and other writers were on their own. That premise was false
+  as measured: `handle_agent_send_keys` called `validate_agent_input` ZERO times (its only
+  callsite is in `validate_agent_prompt`), so a key press into a pty still in canonical/echo mode
+  was echoed by the kernel, read by a shell or a still-booting harness, and answered `ok`. The
+  callers left on that door are exactly the ones with no retry helper. Measured
+  (`grep -rln send-keys home/.overlord/tools scripts`): 16 files, of which 10 use the literal
+  `agent send-keys` — slash-command delivery in `rollout-modes.sh`, `defer-mode-reapprove.py`,
+  `broadcast-to-fleet.py`; interrupt/quit in `self-restart.sh`, `migrate-lane.sh`,
+  `migrate-unnamed-lane.sh`, `relaunch-lane.sh`, `relaunch-lane-monorepo.sh` (which also uses the
+  raw `pane send-keys`), `seed-role-records.sh`, `submit-stuck-drafts.sh` — and 6 reach it through
+  their own invocation form (`restart-fleet.py`, `prompt-watch.py`, `reconcile-mode.py`,
+  `propagate-mode-change.py`, `undo-self.py`, `lane-supervise`).
+- **Change:** `handle_agent_send_keys` refuses with `agent_send_keys_not_ready` when the pty's
+  line discipline says no interactive agent is reading it, using the existing predicate
+  (`PtyInputGuard::validate_agent_input`) — the predicate is shared, the answer is not. The check
+  sits after key validation and after `runtime_hosts_agent`, before the single `try_send_bytes`,
+  so a refused key press writes nothing. `AGENT_TERMINAL_NOT_READY` is now door-neutral ("input
+  would be echoed, not delivered") because both doors quote it; the send-keys CLI `after_help` and
+  `docs/next/website/src/content/docs/cli-reference.mdx` say when the code appears.
+- **Why this cannot refuse a shell or a composer:** the check is reached only once
+  `runtime_hosts_agent` has proved the AGENT BINARY is the pane's foreground job. A pane sitting at
+  a shell prompt is refused earlier by the existing `effective_known_agent` / foreground checks
+  (unchanged), and a human typing into a live TUI's composer is in raw mode, so it is accepted.
+  What the check actually covers is the boot window — agent in the foreground, terminal not yet
+  taken — which is precisely where the keystrokes were being lost. The interrupt flows
+  (`ctrl+c` twice from `restart-fleet.py`, `self-restart.sh`, `migrate-*.sh`) target a live agent
+  in raw mode and keep working; if an agent has released the tty while remaining the foreground
+  job, those keys were already being discarded, so the refusal reports a loss that existed.
+- **Why a second code instead of `agent_not_ready`:** `agent_not_ready` is the code
+  `~/.overlord/tools/prompt-deliver.sh` RE-ATTEMPTS (swarm-72vu). A keys refusal that borrowed it
+  would look retryable to that helper and would make "one code, one meaning" false for every
+  reader of the contract. Callers can now tell a refused key press from a refused prompt without
+  parsing a message; the remedy (wait until the agent owns the terminal) is the same on both doors,
+  and anything written later for keys can retry this code instead, safely, because it is pre-write.
+- **Why `pane.send_keys` is untouched:** it is the raw pane-level door, with no agent precondition
+  and callers that legitimately type into an ordinary shell (`relaunch-lane-monorepo.sh` uses
+  `pane send-keys <pane> Enter`). Refusing a canonical pty there would refuse an operator's shell;
+  the agent door is where "the pane is claimed by an agent that has not taken it" is knowable.
+  `pane run` / `pane send-text` are likewise unchanged.
+- **Tested:** `platform/agent_input_tests.rs` drives `agent.send_keys` through the same
+  `handle_api_request` dispatch the server uses, against a REAL pty: with the slave in
+  canonical+echo (the booting state) the answer is `agent_send_keys_not_ready`, the message names
+  canonical/echo, and the slave side reads ZERO bytes; flipping that same pty to raw mode, the same
+  call is accepted and the keys arrive (`ESC[A` then the line ending ICRNL produces from Enter).
+  A third test, `the_slave_side_instrument_reports_bytes_that_are_actually_written`, writes bytes
+  to the master directly and requires the slave read to see them — without it a "zero bytes"
+  assertion on a canonical pty could be a property of the instrument rather than of the refusal.
+  `test/verify-agent-not-ready-prewrite.sh` is extended to audit the new code (emitted, only from
+  `handle_agent_send_keys`, before that function's first write) and to pin both new evidence tests
+  by name; mutation-tested four ways, each reverted afterwards with the tree returning green:
+  (M1) a second `agent_send_keys_not_ready` after the write — caught as post-write; (M2) the code
+  renamed — caught as disappeared; (M3) the code emitted from `validate_agent_prompt` — caught as
+  un-audited; (M4) the instrument test renamed away — caught as a lost proof. The prompt path's
+  own evidence and `home/.overlord/tools/test_prompt_deliver.py` (10 tests) stay green.
+- **Build:** degraded-local (the Fly builder is suspended for overdue invoices), toolchain 1.96.1
+  via `env -u RUSTUP_TOOLCHAIN PATH=$HOME/.cargo/bin:$PATH` (the ambient `RUSTUP_TOOLCHAIN=1.99.0`
+  overrides `rust-toolchain.toml`), `ZIG=$HOME/.local/share/mise/installs/zig/0.16.0/zig`,
+  `just test` with nextest's `--no-fail-fast`. Full suite green: nextest 4215 run / 4215 passed /
+  0 failed / 17 skipped (31.9s, first test-profile build 3m20s, `target/` 5.9G), then the
+  maintenance, ui-hot-path-architecture, integration-assets and docs-contract recipes passed.
+- **What this does NOT prove:** the termios predicate itself (bykl's tests own that); that a
+  `pi` boot window has exactly this length; anything on Windows, where the guard is still the
+  no-op stub — the fact is a Unix line-discipline fact; and that every caller reacts well to the
+  new code. Where a caller fails loudly it is `broadcast-to-fleet.py`, which returns
+  `clear input: …` instead of typing into a booting pane and later reporting "palette did not
+  highlight" — the delivery was already lost, so a named refusal is the better failure.
+- **If reverted:** key presses are silently typed into a booting pane again, on the paths that
+  have no retry helper — slash-command delivery and lane interrupts — and `agent send-keys`
+  reports `ok` for a delivery the kernel ate.
+
+## 2026-12-04 — `agent_not_ready` is a pre-write refusal, and a shell tool bets on it (swarm-72vu)
+
+- **Problem:** `agent prompt` answers `agent_not_ready` while a pane's pty is still canonical/echoing
+  (swarm-bykl, 295e7ed5). `~/.overlord/tools/prompt-deliver.sh` (swarm-plzb, merged 5746e8870)
+  RE-ATTEMPTS that answer and nothing else, so the delivery patience the whole fleet now uses rests
+  on one unstated property: the refusal is emitted before any byte is written. The shell layer
+  cannot re-verify it — it only trusts the error's name. If that error ever grows a SECOND cause
+  that fires after the write, every wake, nudge, compaction and newly spawned lane's first prompt
+  becomes a possible DUPLICATE TURN, silently: the receipt is honest, the turn just runs twice.
+- **The invariant:** **`agent_not_ready` means "nothing was written, retrying is safe"**. It is not
+  "the agent is busy" and not "the request was rejected"; those may follow a write. Any new cause
+  of this code that can fire after input reaches the pty is a breaking change to a consumer outside
+  this crate.
+- **The dependent:** `~/.overlord/tools/prompt-deliver.sh` (mirror `home/.overlord/tools/`). It
+  retries only this code, exits 1 with the quoted refusal when its bound runs out, and exits 3
+  without retrying anything else. Both `agent prompt`'s boot-window refusal and anything a future
+  caller routes through the same helper depend on this section.
+- **Audit of every emit site** (2026-12-04, `grep -rn agent_not_ready src/apps/herdr/src`), all
+  pre-write:
+  - `app/api/agents.rs:179` — no agent record (`effective_known_agent()` is None). In
+    `validate_agent_prompt`, which runs before `submit_agent_prompt` and contains no write.
+  - `app/api/agents.rs:182` — a managed launch is still pending. Same function, same ordering.
+  - `app/api/agents.rs:190` — the agent is no longer the pane's foreground process. Same function.
+  - `app/api/agents.rs:204` — `validate_agent_input` refused the line discipline (the termios fact).
+    Same function; proven end-to-end by `a_prompt_into_a_booting_harness_is_refused_and_writes_
+    nothing`, which reads the SLAVE side of a real pty after the refusal and requires zero bytes.
+  - `app/api/agents.rs:425`, `:431` — `handle_agent_send_keys`: no agent / not the foreground
+    process. Both precede the single `try_send_bytes` in that function. Not retried by anything
+    today (send-keys is not routed through prompt-deliver), and note this path does NOT consult the
+    line discipline: keys are typed into a booting pane. **(Amended 2026-12-04, swarm-xg9u: that
+    last clause stopped being true the same day — `handle_agent_send_keys` now preflights the same
+    predicate under its own code `agent_send_keys_not_ready`, so keys are refused rather than
+    typed into a booting pane. The line numbers in this audit predate that edit; see the
+    swarm-xg9u entry at the top.)**
+  - `app/api/agents.rs:456`, `:459` — the `fn agent_not_ready` constructor itself: a message.
+  - `cli/agent.rs:441` — `agent start`'s own poll outcome, emitted when the started agent is
+    `blocked`. This is a CLI result, not a prompt refusal, and its "write" is the launch that has
+    already happened; prompt-deliver never runs `agent start`, so it cannot be confused with the
+    retryable case. It is listed so nobody has to rediscover that it is out of scope.
+  - `platform/unix_common.rs:672`, `:707` — the reason string and its refusal inside
+    `validate_agent_input`: a termios read, no write.
+- **Change:** this entry; a doc comment on `validate_agent_prompt` (the choke point, where the
+  prompt-path emissions are constructed) naming the dependent and this section; and
+  `test/verify-agent-not-ready-prewrite.sh`, wired into `test/run.sh gates`. The guard reads the
+  source shape: validation may not contain a write primitive, the writing function may not answer
+  this code, every emission in `agents.rs` must sit in a function someone audited, the send-keys
+  refusals must precede its first write, the two evidence tests must still exist by name, and the
+  dependent must still restrict its retry to this code. **NO BUILD:** the Rust change is
+  comment-only (verified: only `///` lines in the diff) and the guard is static, so a degraded-
+  local Rust build would have bought nothing.
+- **Why this and not a Rust test:** the ordering is already EXECUTED end-to-end by bykl's pty test,
+  which asserts zero bytes on the slave; a Rust test asserting "validate was called before submit"
+  would restate a call order the handler makes obvious and would still pass if a write were added
+  inside validation. The realistic regression is exactly the one this guard catches: someone adds
+  `agent_not_ready` to `submit_agent_prompt`, or an eager write to validation, and no test notices
+  because both look locally reasonable. Rejected: building the full gate for a markdown change
+  (degraded-local, ~4.9G target, against a suspended builder); a read-only `terminal_input`
+  raw/line-buffered API (swarm-s3tx, filed, unplanned — and the predicate is a property of the line
+  discipline at that instant, so caching it into a status field is how a stale `done` returns).
+- **Tested:** guard green on the merged tree. Mutation-tested, each reverted afterwards with the
+  tree returning green: (M1) `agent_not_ready` added after the write in `submit_agent_prompt` —
+  caught; (M2) a `try_send_bytes` added inside `validate_agent_prompt` — caught; (M3) a new
+  function emitting the code — caught as un-audited; (M4) the pty evidence test renamed away —
+  caught; (M5) `prompt-deliver.sh`'s retry widened past this code — caught.
+- **What this does NOT prove:** a write performed indirectly through a helper that validation calls
+  (only the literal write tokens are scanned), a code string assembled at runtime, this code being
+  synthesised or renamed at a layer above `agents.rs`, a change in `try_send_bytes` semantics that
+  flushes earlier, and the correctness of the termios predicate itself (bykl's test owns that). It
+  is a tripwire on the shape of the code, not a proof about the running process.
+- **If reverted:** the coupling exists only in the retry loop again — the next person to add a
+  cause to `agent_not_ready` has nothing telling them a shell tool outside this crate is betting on
+  its pre-write timing, and the failure, when it comes, is a duplicated turn with no failing test.
+
+## 2026-12-04 — a prompt is refused while no agent has taken the terminal (swarm-bykl)
+
+- **Problem:** `herdr agent prompt w17:p7K "<brief>"` returned
+  `{"result":{"type":"agent_prompted"}}` with exit 0, the brief rendered in full in the pane,
+  and no turn ever ran: the session file did not contain it, its mtime never moved, and
+  `agent_status` stayed `done` across 30 polls. Three signals said "delivered" and nothing was.
+  Measured cause: the lane had been woken by rez at 12:23:24 and its pi was still booting
+  (first session record 12:23:27, TUI up around 12:23:33); a pty whose agent harness has not
+  taken it is in canonical mode with echo on, so the kernel echoed the bytes to the screen and
+  the booting harness discarded them. Reproduced on the real pi binary in a pty
+  (2026-12-04, `python3 pty` probe, marker written then read back from the session): at T+1.5s
+  and T+3.0s ICANON+ECHO were set, the marker was echoed at the moment it was written and
+  never became a turn; at T+4.5s and T+6.0s ICANON/ECHO were clear, nothing was echoed and the
+  marker became a turn. So the state that leaves pi rendering input without consuming it is
+  "its TUI has not taken the pty yet", and the false receipt was herdr's.
+- **Change:** `herdr agent prompt` now preflights the pane's own line discipline before writing
+  anything. New `platform::unix_common::pty_input_owner` classifies a pty master as
+  `Interactive` (raw, no echo) or `LineBuffered` (canonical and/or echoing), `PtyInputGuard::validate_agent_input`
+  refuses the latter with `AGENT_TERMINAL_NOT_READY`, and `validate_agent_prompt` answers
+  `agent_not_ready` (nothing sent) instead of `agent_prompted`. On Linux the guard stops being
+  the no-op stub it was: the canonical/echo fact is the same on every Unix, only the
+  `_PC_MAX_CANON` preflight stays Darwin-specific. The CLI help and the refusal message say the
+  agent has not taken the terminal and that the caller should retry.
+- **Why this approach:** termios is the kernel's record of who is reading the terminal, so it is
+  a fact about the process, not a guess about how a given agent version renders — and it is the
+  same predicate rez's replay already relies on (`tuiTerminalState` in `replay.go`: "a shell, and
+  a harness that is still in its boot sequence, leave the pty in canonical mode with echo on;
+  a TUI that owns the keyboard puts it in raw mode"). The two facts are complementary and herdr
+  now checks both: `runtime_hosts_agent` asks "is an agent process in the foreground job?"
+  and the new preflight asks "has it taken the terminal?", which is exactly the pair rez pairs
+  (`resumedHarnessRunning` plus `tuiTerminalState`) because raw mode alone can be left behind by
+  a suspended harness." Rejected: waiting inside `agent prompt`
+  (changes the call's latency and blocking semantics for every caller, and rez already polls);
+  observing the echo and matching our own text (same fact, slower and racy); a new error code
+  (strict consumers already retry `agent_not_ready`, and the message carries the reason);
+  patching pi (a TUI that accepts keystrokes before it renders would be lying differently — its
+  side of the finding is recorded here instead).
+- **Tested:** `src/platform/agent_input_tests.rs` — `pty_input_owner` on real `openpty` pairs
+  (fresh pty, raw, echo-without-canonical, canonical-without-echo, a pipe as "no line
+  discipline"), `validate_agent_input`'s refusal text, and an in-process app test over a real
+  pty actor: a prompt into a booting (canonical+echo) pane is refused with `agent_not_ready`,
+  the refusal names canonical/echo, and not one byte reaches the slave; after the same pane is
+  put in raw mode the prompt is accepted and the bytes arrive. Isolated e2e (own `--session`, own
+  `XDG_CONFIG_HOME`/`HOME`, fixture `/tmp/bykl-e2e/pi`: a bash harness that prints, sleeps with
+  the pty in canonical+echo, then `stty raw -echo` and drains whatever arrived while it was
+  booting) run against both the patched dev binary and the installed 0.9.5 on the identical
+  fixture: 0.9.5 answered `agent_prompted` during the boot window, the text rendered in the pane
+  and never reached the fixture; the patched binary answered `agent_not_ready` naming
+  canonical/echo, wrote nothing and rendered nothing; both accepted the prompt after the fixture
+  took the terminal, and the text did arrive there. `tests/cli/agents.rs`'s fake agent used to
+  read lines from a canonical pty; it now takes the terminal with `stty raw -echo` and reads
+  byte-wise, because a fake agent that never takes the terminal is exactly the state this change
+  refuses (its `bin`-only PATH gets a copy of `stty`). Clippy is red at HEAD on unrelated
+  `too_many_arguments` errors in `src/persist/restore.rs` and a deprecated `fetch_update` in
+  `src/client/endpoint/writer.rs`; none of the touched files produced a clippy warning, and
+  `cargo fmt --check` is pre-existing red in files this change does not touch.
+- **If reverted:** a prompt into a booting or keeper-adjacent pane returns `agent_prompted`,
+  echoes into the pane, and silently never runs — the failure this bead measured.
+
 ## 2026-12-03 — a keeper-held pane is not reported as an idle agent (swarm-mknm)
 
 - **Problem:** a hibernated lane's pane keeps its persisted agent session and its last status
@@ -210,3 +416,158 @@ append an entry after landing a change. A few lines per entry, not an essay.
 - **If reverted:** restores go back to a roleless command that reaches `pil` only through the
   operator's shell function, so any lane whose tab label is not a name — every restored single-tab
   workspace — starts with no mode again, and the warning that names it disappears with the role.
+
+### 2026-12-04 — a display-agent clear that cleared nothing is an error, not `ok` (swarm-8ati)
+
+- **Problem:** `pane.report_metadata --clear-display-agent` is scoped to the reporting source, which
+  is right — one agent must not clear another's binding — but a clear from a source that owned no
+  binding removed nothing and still answered `{"type":"ok"}` with exit 0. Measured by the fleet on a
+  live pane (wE:p1), control pair: publish `--source probe:test-a` → binding appears; clear
+  `--source fleet:bd` → **exit 0 and the binding survives**; clear `--source probe:test-a` → gone.
+  A lane that followed a printed remedy naming a mismatched source concluded it had released its
+  claim while it kept publishing a bead it had finished — the fleet's recurring "report success for
+  work not done" defect, in the binary rather than in a shell script.
+- **Change:** before applying a report, `handle_pane_report_metadata` now asks the terminal whether
+  the reporting source holds a *visible* display-agent binding (entry present, TTL not expired,
+  `agent`/`applies_to_source` guards matching) and, if it does not, answers
+  `display_agent_cleared_nothing` naming the source that does own the visible binding (or saying no
+  display agent is set), exits the CLI 1, and applies none of the report. Two read-only helpers on
+  `TerminalState` (`display_agent_binding_owner`, `display_agent_binding_is_visible`) carry the rule,
+  the owner one mirroring `newest_metadata_display_agent`'s exact selection so the named source is
+  the one a retry with `--source <owner>` will actually clear.
+- **Why this approach:** an error is the only signal that survives every caller — the CLI maps an
+  error response to exit 1 (`print_response`), the fleet's own `~/.overlord/bin/bd` `binding_clear`
+  already branches on the exit status and re-reads the pane afterwards, and `stalled-lanes.py`
+  already prints the remedy with a `<publisher-source>` placeholder. Rejected: a new success result
+  variant carrying `cleared: bool` (it would break every client deserialising the current
+  `{"type":"ok"}` and the tree's endpoint rule forbids changing an advertised method's result
+  shape); clearing the *effective* binding regardless of source (that is the scoping hole the
+  original design closed on purpose); and applying the rest of the report while erroring on the
+  clear (an error that half-applied is worse than one that applied nothing). Deliberately unchanged:
+  a report rejected as a stale sequence still answers `ok`, because that is a duplicate of work
+  already done, not a clear that did nothing. `clear_title`/`clear_state_labels` keep the old
+  silent-success behaviour — same defect class, but changing three fields at once would make
+  existing hook callers fail for a reason this bead did not measure; they are a follow-up.
+- **Tested:** `cargo test --bin herdr -- app::api::panes::tests::pane_clear_display_agent` →
+  **2 passed, 3812 filtered out, exit 0** (`pane_clear_display_agent_refuses_a_clear_that_clears_nothing`,
+  `pane_clear_display_agent_refusal_applies_no_other_field`). Negative control on the same command:
+  with the guard disabled (`if false && params.clear_display_agent`) both tests fail with
+  `missing field error` — i.e. the old code answered success — exit 101. End-to-end through the real
+  binary and a spawned server: `cargo test --test cli --
+  clearing_a_display_agent_from_a_foreign_source_fails_and_names_the_owner` → **1 passed, 125
+  filtered out, exit 0**; it reproduces the measured control pair and asserts exit code 1, the error
+  code, both source names in the message, the surviving binding, and that the owner's own clear
+  still exits 0 and removes it. Build/tests ran **degraded-local** (`cargo +1.96.1`,
+  `ZIG=…/zig/0.16.0/zig`): the remote path was attempted first and failed — `cargo remote-3000 -r fly
+  -d 1.96.1 -- test …` exits 4, `ssh: connect to host fdaa:df:f67a:a7b:ce:f3af:a7d5:2 port 2222:
+  Connection timed out` / rsync 255, `flyctl` has no token and the dxdb proxy port is refused — the
+  same open operator ask as the 2026-12-03 entries. `test/verify-mirror-live.sh` is red on this
+  branch for three files this change does not touch (`tools/overlord-wake.sh`,
+  `tools/stalled-lanes.py`, `tools/test_stalled_lanes.py`: their live content is committed on
+  `herdr-unknown-held`, a lineage neither HEAD nor `origin/master` reaches).
+- **If reverted:** a mismatched-source clear silently succeeds again, so a caller cannot tell
+  "cleared" from "cleared nothing", and the next lane that follows a remedy naming the wrong source
+  keeps advertising a bead it has finished while looking busy.
+
+## 2026-12-04 — CLI integration tests own their agent config roots (swarm-thtz)
+
+- **Problem:** the suite was filed as red on a clean mainline (~20 failures in `tests/cli.rs`, 2 in
+  `tests/live_handoff.rs`), which makes a red run unattributable and `cargo test` useless as a gate.
+  Re-measured at trunk tip `daebb9e66`: **4185 run, 4183 passed, 2 failed** with `--no-fail-fast`.
+  The ~22 does not reproduce at this tip, and the 2 that remain are one cause, not two:
+  `cases::sessions::integration_commands_run_locally_when_server_is_missing` and
+  `integration_status_outdated_only_prints_action_for_legacy_install`. Both pin HOME to a temp dir,
+  but `pi_extension_dir()` (`src/integration/env.rs:36`) reads `PI_CODING_AGENT_DIR` *before* `$HOME`,
+  so the CLI child wrote the developer's real
+  `~/.pi-profile-switch/instances/<lane>/extensions/herdr-agent-state.ts` while the test asserted the
+  temp file. Measured as an A/B on the same binary: with the lane's own `PI_CODING_AGENT_DIR` set,
+  the three `cases::sessions::integration_*` tests are 1 passed / 2 failed; with it unset, 3 passed.
+  The suite had been writing into the operator's live pi instance dirs since at least 2026-11-06.
+- **Change:** `AGENT_CONFIG_ROOT_ENV_VARS` and `isolated_cli_command()` in `tests/cli/harness.rs` —
+  every config-root override the product honours (`src/integration/env.rs:12-27`, plus
+  `XDG_CONFIG_HOME`/`XDG_STATE_HOME`) is `env_remove`d from a CLI child a test spawns with a pinned
+  HOME, and `tests/cli/sessions.rs` spawns through it. A test,
+  `isolated_cli_command_strips_agent_config_root_overrides`, asserts the list is stripped by
+  inspecting `Command::get_envs()`, so a regression is caught on a machine whose shell exports none of
+  them. `justfile`'s `test` and `ci-tests` now pass `--no-fail-fast`.
+- **Why this approach:** the bead's option (a), hermetic environment, rather than a named skip,
+  because nothing is missing — the test accepts an input it does not own. A skip would also have
+  hidden a real bug: an install that lands in the developer's live agent directory. Rejected:
+  `#[ignore]` (bead forbids it, and it is the same silence in another colour); pointing
+  `PI_CODING_AGENT_DIR` at a decoy inside the temp home (that asserts the override *is* honoured,
+  i.e. the opposite of isolation). `--no-fail-fast` was added because nextest is fail-fast by
+  default: the gate's first run executed **196 of 4185** and cancelled, which is precisely the
+  "partial suite reads as a small problem" defect the bead describes.
+- **Tested:** `just test` (nextest + maintenance + ui-hot-path + integration-assets + docs-contract)
+  green in 53 s, `4186 tests run: 4186 passed, 17 skipped`, exit 0; the three integration tests pass
+  with `PI_CODING_AGENT_DIR` still exported, and the leak directory's mtime is unchanged across a run
+  (before = after = 1796389692). Ran **degraded-local**: the fly builder cannot start because org
+  `apothic-ai-hq` is suspended for overdue invoices (`machine start` refused, ask `ub_grm86w`), so
+  builds ran here with `ZIG=…/zig/0.16.0/zig` and toolchain 1.96.1 per `rust-toolchain.toml`; with
+  zig 0.17.0 the ghostty-vt build fails as designed.
+- **If reverted:** the two integration tests fail again on any machine whose shell exports an agent
+  config root — every pi lane, which is most of the fleet — and the suite resumes writing into the
+  operator's live `~/.pi*` instance directories on each run.
+
+## 2026-12-05 — herdr owns the content policy and refuses it at its own doors (swarm-emdo)
+
+- **Problem:** the held-workspace hold was the roster's own constant
+  (`behold.guard.DENIED_WORKSPACES = {w2}`, `DENIED_TABS/PANES = {wE:t19}`) enforced only in the
+  roster's read path, and this tree had zero references to any hold concept: `handle_agent_read`
+  resolved a target, looked up the runtime and read the terminal snapshot. Measured on a pane held
+  by the identical policy (swarm-7oe, w17 denied by a private roster run):
+  `herdr agent read w17:p7T --source visible` answered `rc=0`, 5125 bytes of terminal text. Two
+  layers with two policies, so the record layer withheld values the transport served.
+- **Change:** a content policy this component owns and enforces. `<config root>/content-policy.json`
+  lists withheld workspaces, tabs and panes; an absent file means the built-in default (today's
+  **no file means nothing is withheld** while an unreadable file **fails closed** — every content
+  read refused with `content_policy_unreadable` — instead of decaying into "no policy". There is
+  deliberately no compiled-in list of held ids, and that is worth stating because the first cut of
+  this change had one: public workspace ids restart at `w1` per install, so a list in the binary
+  would hold the *second workspace every user of herdr ever creates*, and would make this fleet's
+  ids mean something in a stranger's install. The snapshot therefore distinguishes
+  `source: file:<path>` (configured, possibly holding nothing) from `source: missing:<path>` (no
+  policy configured), so a consumer can keep its own floor in the second case without guessing. `agent.read`, `pane.read` (and therefore `herdr api wait`, which polls
+  it), `pane.selection_read`, `pane.copy_search` and `pane.edit_scrollback` consult it through one
+  helper (`app/api/content_policy.rs`) and answer `content_withheld` naming the id and the source.
+  `herdr policy list|withhold|release|path` reads and writes the file locally, with an atomic
+  rename, so an edit needs no running server and no restart; `herdr policy list` prints `none
+  configured` with the path when no file exists, because "no policy here" is a fact worth reading. `session.snapshot` publishes the
+  effective policy as `content_policy`, with its `source`, so a consumer derives its held set from
+  the list enforced here rather than keeping a second one.
+- **Why this approach:** the decision record
+  (`docs/fleet-model/DECISION-held-workspace-scope-2026-12-04.md`) left two directions and named
+  this one — invert the source of truth instead of duplicating it. In this tree that means the
+  transport enforces and publishes, and the roster reads. Rejected: keeping the lists in
+  `config.toml` (an invalid value falls back to a safe default and warns: fail-**open**, exactly
+  wrong for a hold); a socket method to set the policy (only works with a server running, and adds
+  request/schema surface to an operator edit); enforcing on the client subscription stream (that
+  stream is how the operator sees their own screen — refusing it blanks a terminal and withholds
+  nothing from anyone who wanted the text); caching the file at startup (a policy edit would need a
+  fleet-wide restart); and refusing *everything* on an absent file, which would make a fresh
+  install unusable and teach the next person to bypass the check.
+- **What it is, precisely:** which tools may pull **text out of a pane through the API**. Not a
+  visibility switch — the TUI draws from the server's own terminal state and is untouched — and not
+  a security boundary: every lane runs as the same uid and the API socket is `0600`, so it stops an
+  accident, not an intent.
+- **Tested (degraded-local build, see below):** `cargo test --bin herdr -- content_policy` — 16
+  passed, 0 failed. Nine are the loader's own: absent file = built-in default; a file is
+  authoritative even when it holds nothing (the default is not merged back in); malformed JSON,
+  a future version and an id that could never match are all refused rather than half-enforced;
+  save→load round-trips, including that a release writes a file which genuinely omits the entry;
+  and a missing file is a different published fact from a file holding nothing. Seven
+  drive the real handlers over a private config root: a held workspace refuses `pane.read` with
+  `content_withheld`, the message names the id and the policy, and the response carries no result
+  or text at all; an unheld workspace still reads (the positive control, without which a filter
+  that refused everything would pass); a pane id named directly is refused in an unheld workspace;
+  an unparsable file refuses with `content_policy_unreadable`; selection text is refused; and the
+  snapshot's `content_policy` equals the lists the refusal consults. The API schema artifact was
+  regenerated (`HERDR_UPDATE_API_SCHEMA=1`), and `generated_protocol_schema_artifact_is_current`
+  passes. Build/tests ran **degraded-local** (`ZIG=/home/bitnom/.local/share/mise/installs/zig/0.16.0/zig`)
+  because `cargo-remote-3000`'s builder is not reachable: `ssh fly-builder` times out and
+  `ub_grm86w` records the machine as stopped, with starting it needing fly.io auth this box lacks.
+  No toolchain or machine configuration was changed. Note the local compiler is 1.99.0 through the
+  mise shim, while `rust-toolchain.toml` pins 1.96.1.
+- **If reverted:** the transport serves terminal text for a held pane again, and every consumer
+  that derives its held set from `content_policy` (Behold does) falls back to its own constant — the
+  two layers disagree again, silently, which is the state swarm-emdo was filed about.

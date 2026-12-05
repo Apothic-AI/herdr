@@ -20,6 +20,7 @@ mod checksum;
 mod cli;
 mod client;
 mod config;
+mod content_policy;
 mod copy_mode;
 mod detect;
 mod events;

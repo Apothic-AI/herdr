@@ -650,6 +650,68 @@ pub(crate) fn set_default_plugin_pane_pwd(env: &mut Vec<(String, String)>, cwd: 
     }
 }
 
+/// Who is reading a pty, judged from the terminal's own line discipline.
+///
+/// A shell, and an agent harness that is still in its boot sequence, leave the pty in
+/// canonical mode with echo on: bytes written there are echoed to the screen by the
+/// kernel and held for a reader that either does not exist yet or is not the agent.
+/// Only a TUI that owns the keyboard puts the pty in raw mode. This is a fact about
+/// the process holding the terminal, not a guess about what a particular version of
+/// an agent renders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PtyInputOwner {
+    /// Raw mode, no echo: a full-screen TUI owns the keyboard and will read what is written.
+    Interactive,
+    /// Canonical and/or echoing: a shell or a booting wrapper owns the pty, so a
+    /// submission is line-buffered and echoed instead of reaching the agent.
+    LineBuffered,
+}
+
+/// Refusal text for input aimed at a pty nobody interactive is reading.
+///
+/// Deliberately door-neutral ("input", not "a prompt"): `agent prompt` and `agent send-keys`
+/// share this predicate, and the sentence has to stay true for a key press as well.
+pub(crate) const AGENT_TERMINAL_NOT_READY: &str = "the pane's terminal is still in \
+canonical/echo mode, so the agent has not taken it yet and input would be echoed, \
+not delivered";
+
+/// Read the line discipline of the terminal `fd` and classify its reader.
+/// `Ok(None)` means `fd` is not a terminal (a pipe, `/dev/null`, a remote bridge), so
+/// there is no line discipline to judge.
+pub(crate) fn pty_input_owner(fd: std::os::fd::RawFd) -> std::io::Result<Option<PtyInputOwner>> {
+    let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+    if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } != 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOTTY | libc::EOPNOTSUPP) => Ok(None),
+            _ => Err(error),
+        };
+    }
+    let termios = unsafe { termios.assume_init() };
+    if termios.c_lflag & libc::ICANON != 0 || termios.c_lflag & libc::ECHO != 0 {
+        Ok(Some(PtyInputOwner::LineBuffered))
+    } else {
+        Ok(Some(PtyInputOwner::Interactive))
+    }
+}
+
+/// Refuse a submission when the pty is demonstrably not being read by an interactive
+/// agent. A closed actor (`None`) is left to the write itself to report.
+pub(crate) fn validate_agent_input(master: Option<&std::fs::File>) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    let Some(master) = master else {
+        return Ok(());
+    };
+    match pty_input_owner(master.as_raw_fd())? {
+        Some(PtyInputOwner::LineBuffered) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            AGENT_TERMINAL_NOT_READY,
+        )),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

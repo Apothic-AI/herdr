@@ -137,6 +137,15 @@ impl App {
     }
 
     /// Runs every check that can reject a prompt without touching the pane.
+    ///
+    /// THE `agent_not_ready` CONTRACT (swarm-72vu): every refusal this function returns is
+    /// emitted BEFORE any byte is written, and `~/.overlord/tools/prompt-deliver.sh` depends on
+    /// exactly that — it re-attempts a prompt on `agent_not_ready` and on nothing else, because a
+    /// retried REFUSAL cannot duplicate a turn. If a check here ever has to write first, or if
+    /// `submit_agent_prompt` ever answers this code after writing, that retry becomes a duplicate
+    /// turn and NOTHING fails. Pinned by `test/verify-agent-not-ready-prewrite.sh` and the pty
+    /// evidence in `platform/agent_input_tests.rs`; read the 2026-12-04 entry for this invariant
+    /// in `DECISIONS.md` before changing either side of it.
     fn validate_agent_prompt(
         &self,
         id: String,
@@ -190,6 +199,20 @@ impl App {
                 "agent_not_ready",
                 format!(
                     "agent {} is no longer the pane foreground process",
+                    params.target
+                ),
+            ));
+        }
+        // The check above proves an agent process holds the pane; it cannot tell whether
+        // that process has taken the terminal. Until it has, the pty's line discipline
+        // echoes the prompt to the screen and no agent ever reads it (swarm-bykl), so a
+        // write now would be reported as delivered while nothing runs. Refuse instead.
+        if let Err(err) = runtime.validate_agent_input() {
+            return Err(encode_error(
+                id,
+                "agent_not_ready",
+                format!(
+                    "agent {} cannot take a prompt right now: {err}",
                     params.target
                 ),
             ));
@@ -281,6 +304,11 @@ impl App {
         else {
             return agent_not_found(id, &params.target);
         };
+        // `agent.read` is a content door: the operator's content policy is
+        // consulted here, before the terminal is touched (swarm-emdo).
+        if let Some(error) = self.content_withheld_error(&id, resolved.ws_idx, resolved.pane_id) {
+            return error;
+        }
         let snapshot = crate::app::api_helpers::read_terminal_snapshot(
             pane,
             params.source,
@@ -380,6 +408,17 @@ impl App {
         encode_success(id, ResponseResult::AgentExplain { explain: value })
     }
 
+    /// Answers `agent.send_keys` — the key-press door onto a pane's pty.
+    ///
+    /// THE PRE-WRITE CONTRACT (swarm-72vu, extended to this path by swarm-xg9u): every refusal
+    /// here is emitted before any byte is written, so nothing in the fleet can replay keys or a
+    /// prompt by retrying a refusal. The line-discipline refusal at the end of the checks below
+    /// has its own code (`agent_send_keys_not_ready`) rather than borrowing `agent_not_ready`:
+    /// the two paths share the PREDICATE (`validate_agent_input`), not the answer, so a caller —
+    /// or a retry helper written for prompts — can tell a refused key press from a refused
+    /// prompt without parsing a message. `test/verify-agent-not-ready-prewrite.sh` audits every
+    /// emission in this function against the first write; read the 2026-12-04 entry for it in
+    /// `DECISIONS.md` before moving one.
     pub(super) fn handle_agent_send_keys(
         &mut self,
         id: String,
@@ -417,6 +456,21 @@ impl App {
                 return encode_error(id, "invalid_key", format!("unsupported key {key}"));
             }
         };
+        // `runtime_hosts_agent` above proves the agent binary is the pane's foreground job; it
+        // cannot tell whether that process has TAKEN the terminal. A harness still in its boot
+        // sequence leaves the pty canonical/echoing, so the kernel owns these keystrokes: it
+        // echoes them and hands them to a reader that is not the agent, and the keys are lost
+        // (the send-keys half of swarm-bykl's finding, swarm-xg9u). Refuse before writing.
+        if let Err(err) = runtime.validate_agent_input() {
+            return encode_error(
+                id,
+                "agent_send_keys_not_ready",
+                format!(
+                    "agent {} cannot take key presses right now (send-keys refused): {err}",
+                    params.target
+                ),
+            );
+        }
         let bytes: Vec<u8> = encoded.into_iter().flatten().collect();
         if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes)) {
             return encode_error(id, "agent_send_keys_failed", err.to_string());

@@ -537,6 +537,8 @@ pub(crate) struct RemoteSshConfigPaths {
 pub(crate) const REMOTE_BRIDGE_IDLE_TIMEOUT_SUPPORTED: bool =
     cfg!(any(target_os = "linux", target_os = "macos"));
 
+#[cfg(all(test, unix))]
+mod agent_input_tests;
 #[cfg(unix)]
 mod remote_bridge;
 #[cfg(all(test, unix))]
@@ -547,16 +549,23 @@ mod unix_common;
 /// Their _PC_MAX_CANON values need not describe the actual queue capacity.
 #[cfg(all(unix, not(target_os = "macos")))]
 #[derive(Clone, Default)]
-pub(crate) struct PtyInputGuard;
+pub(crate) struct PtyInputGuard(std::sync::Weak<std::fs::File>);
 
 #[cfg(all(unix, not(target_os = "macos")))]
 impl PtyInputGuard {
-    pub(crate) fn new(_master: &std::sync::Arc<std::fs::File>) -> Self {
-        Self
+    pub(crate) fn new(master: &std::sync::Arc<std::fs::File>) -> Self {
+        Self(std::sync::Arc::downgrade(master))
     }
 
     pub(crate) fn validate(&self, _bytes: &[u8]) -> std::io::Result<()> {
         Ok(())
+    }
+
+    /// Refuse a submission to a pty whose line discipline says no interactive agent is
+    /// reading it. Unlike the canonical-length preflight, this is not Darwin-specific:
+    /// canonical mode with echo is the same fact on every Unix.
+    pub(crate) fn validate_agent_input(&self) -> std::io::Result<()> {
+        unix_common::validate_agent_input(self.0.upgrade().as_deref())
     }
 }
 #[cfg(unix)]
