@@ -577,6 +577,68 @@ mod tests {
         app
     }
 
+    #[test]
+    fn a_missing_worktree_checkout_is_a_printed_field_not_a_label_suffix() {
+        let mut app = app_with_linked_worktree();
+        app.state.ensure_test_terminals();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock should be after unix epoch")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "herdr-checkout-state-{}-{stamp}",
+            std::process::id()
+        ));
+        let checkout = base.join("leaked-worktree");
+        std::fs::create_dir_all(&checkout).unwrap();
+
+        let terminal_id = {
+            let ws = &mut app.state.workspaces[0];
+            ws.custom_name = None;
+            ws.worktree_space.as_mut().unwrap().checkout_path = checkout.clone();
+            let root_pane = ws.tabs[0].root_pane;
+            ws.tabs[0].terminal_id(root_pane).unwrap().clone()
+        };
+        app.state.terminals.get_mut(&terminal_id).unwrap().cwd = checkout.clone();
+
+        // Positive control: the checkout exists, so the record reads linked
+        // and the label is the directory's real name.
+        let listed = app.workspace_list_info();
+        let printed = serde_json::to_value(&listed[0]).unwrap();
+        assert_eq!(printed["label"], "leaked-worktree");
+        assert_eq!(printed["worktree"]["checkout_state"], "linked");
+
+        // Remove the checkout while the pane's shell is still inside it. The
+        // kernel decorates that cwd with " (deleted)" on the next read, which
+        // is the decoration the label used to repeat.
+        std::fs::remove_dir_all(&checkout).unwrap();
+        app.state.terminals.get_mut(&terminal_id).unwrap().cwd =
+            std::path::PathBuf::from(format!("{} (deleted)", checkout.display()));
+
+        let listed = app.workspace_list_info();
+        let printed = serde_json::to_value(&listed[0]).unwrap();
+        assert_eq!(
+            printed["label"], "leaked-worktree",
+            "a label must not assert a record state"
+        );
+        assert_eq!(
+            printed["worktree"]["checkout_state"], "checkout-missing",
+            "the record state must be a field a caller can key on"
+        );
+
+        // A reader that greps only labels still finds the record (so not-found
+        // cannot mean the record is gone), and no label carries a record-state
+        // word.
+        let labels: Vec<&str> = listed
+            .iter()
+            .map(|workspace| workspace.label.as_str())
+            .collect();
+        assert!(labels.iter().any(|label| label.contains("leaked-worktree")));
+        assert!(!labels.iter().any(|label| label.contains("deleted")));
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
     fn app_with_worktree_group() -> App {
         let mut app = app_with_linked_worktree();
         let mut parent = Workspace::test_new("parent");

@@ -458,6 +458,13 @@ impl App {
                     repo_root: space.repo_root.display().to_string(),
                     checkout_path: space.checkout_path.display().to_string(),
                     is_linked_worktree: space.is_linked_worktree,
+                    // Read the filesystem at report time: a stored boolean
+                    // would go stale exactly the way the label did.
+                    checkout_state: if space.checkout_path.is_dir() {
+                        crate::api::schema::CheckoutState::Linked
+                    } else {
+                        crate::api::schema::CheckoutState::CheckoutMissing
+                    },
                 }),
         }
     }

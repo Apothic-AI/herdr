@@ -82,6 +82,21 @@
           ],
           "type": "string"
         },
+        "CheckoutState": {
+          "description": "Whether the checkout a worktree workspace record names still exists.\n\nThis is a FIELD rather than a label suffix because the record and the\ndirectory have different lifetimes: a workspace record can outlive its\ncheckout, and a reader must be able to tell that apart from an absent\nworkspace record without parsing a human-facing label.",
+          "oneOf": [
+            {
+              "const": "linked",
+              "description": "The checkout directory exists on disk.",
+              "type": "string"
+            },
+            {
+              "const": "checkout-missing",
+              "description": "The workspace record exists, but the checkout directory it names does not.",
+              "type": "string"
+            }
+          ]
+        },
         "EventData": {
           "oneOf": [
             {
@@ -1193,6 +1208,9 @@
             "checkout_path": {
               "type": "string"
             },
+            "checkout_state": {
+              "$ref": "#/schemas/event/$defs/CheckoutState"
+            },
             "is_linked_worktree": {
               "type": "boolean"
             },
@@ -1211,7 +1229,8 @@
             "repo_name",
             "repo_root",
             "checkout_path",
-            "is_linked_worktree"
+            "is_linked_worktree",
+            "checkout_state"
           ],
           "type": "object"
         },
@@ -1746,6 +1765,21 @@
             "target"
           ],
           "type": "object"
+        },
+        "CheckoutState": {
+          "description": "Whether the checkout a worktree workspace record names still exists.\n\nThis is a FIELD rather than a label suffix because the record and the\ndirectory have different lifetimes: a workspace record can outlive its\ncheckout, and a reader must be able to tell that apart from an absent\nworkspace record without parsing a human-facing label.",
+          "oneOf": [
+            {
+              "const": "linked",
+              "description": "The checkout directory exists on disk.",
+              "type": "string"
+            },
+            {
+              "const": "checkout-missing",
+              "description": "The workspace record exists, but the checkout directory it names does not.",
+              "type": "string"
+            }
+          ]
         },
         "ClientShellSurfaceSetParams": {
           "description": "Updates whether the requesting client shell receives and controls pane presentation.",
@@ -4615,6 +4649,9 @@
             "checkout_path": {
               "type": "string"
             },
+            "checkout_state": {
+              "$ref": "#/schemas/request/$defs/CheckoutState"
+            },
             "is_linked_worktree": {
               "type": "boolean"
             },
@@ -4633,7 +4670,8 @@
             "repo_name",
             "repo_root",
             "checkout_path",
-            "is_linked_worktree"
+            "is_linked_worktree",
+            "checkout_state"
           ],
           "type": "object"
         },
@@ -6904,6 +6942,21 @@
             "dead"
           ],
           "type": "string"
+        },
+        "CheckoutState": {
+          "description": "Whether the checkout a worktree workspace record names still exists.\n\nThis is a FIELD rather than a label suffix because the record and the\ndirectory have different lifetimes: a workspace record can outlive its\ncheckout, and a reader must be able to tell that apart from an absent\nworkspace record without parsing a human-facing label.",
+          "oneOf": [
+            {
+              "const": "linked",
+              "description": "The checkout directory exists on disk.",
+              "type": "string"
+            },
+            {
+              "const": "checkout-missing",
+              "description": "The workspace record exists, but the checkout directory it names does not.",
+              "type": "string"
+            }
+          ]
         },
         "ClientWindowTitleReason": {
           "enum": [
@@ -10873,6 +10926,9 @@
             "checkout_path": {
               "type": "string"
             },
+            "checkout_state": {
+              "$ref": "#/schemas/success_response/$defs/CheckoutState"
+            },
             "is_linked_worktree": {
               "type": "boolean"
             },
@@ -10891,7 +10947,8 @@
             "repo_name",
             "repo_root",
             "checkout_path",
-            "is_linked_worktree"
+            "is_linked_worktree",
+            "checkout_state"
           ],
           "type": "object"
         },

@@ -571,3 +571,45 @@ append an entry after landing a change. A few lines per entry, not an essay.
 - **If reverted:** the transport serves terminal text for a held pane again, and every consumer
   that derives its held set from `content_policy` (Behold does) falls back to its own constant — the
   two layers disagree again, silently, which is the state swarm-emdo was filed about.
+## 2026-12-08 — a missing worktree checkout is a field, not a label suffix (swarm-cjzw)
+
+- **Problem:** a worktree workspace whose checkout_path no longer exists still appeared in the
+  workspace list with " (deleted)" appended to its LABEL, while the RECORD was real:
+  is_linked_worktree true, a checkout_path pointing at nothing, present in the payload. A label is
+  where a fleet reader looks first, so a record-state word there manufactures exactly the
+  read-the-rendering-not-the-record mistake the fleet rules exist to prevent. The first read of a
+  leaked-workspace list took the label as evidence the record was gone.
+- **Where the suffix comes from (measured):** there is no append site in herdr. Linux decorates the
+  target of /proc/<pid>/cwd with ' (deleted)' once the directory has been unlinked. Measured: a
+  scratch process whose cwd was rmdir'ed read back as /tmp/herdr-delcheck.hb6gcd (deleted). herdr
+  reads that path through platform::process_cwd (src/platform/linux.rs:806-811), uses it as the
+  workspace identity cwd (workspace_info -> display_name_from -> resolved_identity_cwd_from), and
+  derives the automatic label with fallback_label_from_cwd
+  (src/workspace/git/discovery.rs), which took cwd.file_name() including the kernel decoration.
+  The only literal ' (deleted)' in herdr source is src/platform/linux.rs:105, which strips it from
+  the executable path; it is not the label site.
+- **Change:** WorkspaceWorktreeInfo carries a new checkout_state field, a kebab-case enum
+  linked | checkout-missing (linked means the checkout directory exists; it is independent of
+  is_linked_worktree), computed at report time from checkout_path.is_dir()
+  (src/app/creation.rs). fallback_label_from_cwd now strips the kernel's deleted-path marker from
+  a label name, but only when the path itself is not a directory, so a real directory legitimately
+  named 'name (deleted)' keeps its name. The API schema artifact was regenerated.
+- **Why a field rather than a smarter label:** a label is human-facing, derived, cacheable and
+  operator-renamable (custom_name); record state must be machine-readable and current at the moment
+  it is read. A caller cannot key on a string it must parse, and an operator rename would erase the
+  state. It is read from the filesystem at report time because a stored boolean would go stale
+  exactly the way the label did.
+- **Tested (degraded-local build):** ZIG=/home/bitnom/.local/share/mise/installs/zig/0.16.0/zig;
+  the local compiler is 1.99.0 through the mise shim while rust-toolchain.toml pins 1.96.1; the
+  build reused the existing target dir. RED control: against the old fallback_label_from_cwd,
+  deleted_cwd_marker_is_not_part_of_the_label failed with left = "leaked-worktree (deleted)" and
+  right = "leaked-worktree". With the fix, 3/3 pass: the label unit test, the workspace_info unit
+  test (linked -> checkout-missing, plus a label-only reader that still finds the record) and the
+  CLI integration test (kept checkout reads linked, deleted checkout reads checkout-missing, the
+  deleted record's label is unchanged and found). HERDR_UPDATE_API_SCHEMA=1 regenerated
+  docs/next/api/herdr-api.schema.json, and generated_protocol_schema_artifact_is_current passes.
+  Full component suite: cargo nextest run --locked --no-fail-fast, 4218 passed, 17 skipped.
+- **If reverted:** a workspace whose checkout is gone again renders the kernel decoration in its
+  label, and no printed field distinguishes that live record from an absent workspace. Any fleet
+  reader that keys on labels repeats the misread, and a cleanup loop that skips such a record never
+  sees its count fall.

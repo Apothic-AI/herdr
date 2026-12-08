@@ -96,6 +96,21 @@ pub struct WorkspaceInfo {
     pub worktree: Option<WorkspaceWorktreeInfo>,
 }
 
+/// Whether the checkout a worktree workspace record names still exists.
+///
+/// This is a FIELD rather than a label suffix because the record and the
+/// directory have different lifetimes: a workspace record can outlive its
+/// checkout, and a reader must be able to tell that apart from an absent
+/// workspace record without parsing a human-facing label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum CheckoutState {
+    /// The checkout directory exists on disk.
+    Linked,
+    /// The workspace record exists, but the checkout directory it names does not.
+    CheckoutMissing,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WorkspaceWorktreeInfo {
     pub repo_key: String,
@@ -103,4 +118,5 @@ pub struct WorkspaceWorktreeInfo {
     pub repo_root: String,
     pub checkout_path: String,
     pub is_linked_worktree: bool,
+    pub checkout_state: CheckoutState,
 }

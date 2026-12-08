@@ -35,11 +35,28 @@ pub fn fallback_label_from_cwd(cwd: &Path) -> String {
         }
     }
 
-    cwd.file_name()
+    let name = cwd
+        .file_name()
         .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty());
+    name.map(|name| clean_label_name(name, cwd))
         .unwrap_or_else(|| cwd.display().to_string())
+}
+
+/// Strip the kernel's deleted-path decoration from a name used as a label.
+///
+/// Linux appends `" (deleted)"` when a path whose target has been unlinked is
+/// read through `/proc/<pid>/cwd`. The marker describes the path's state, not
+/// the directory's name, and a label must not repeat it: a label is where a
+/// reader looks first, so a record-state word there reads as a statement about
+/// the record. A real directory may legitimately be named `"name (deleted)"`,
+/// so only strip the marker when the path itself no longer exists.
+pub(crate) fn clean_label_name(name: &str, cwd: &Path) -> String {
+    if cwd.is_dir() {
+        name.to_string()
+    } else {
+        name.strip_suffix(" (deleted)").unwrap_or(name).to_string()
+    }
 }
 
 pub fn git_worktree_info(cwd: &Path) -> Option<GitWorktreeInfo> {
@@ -796,6 +813,29 @@ mod tests {
         let label = root.file_name().and_then(|name| name.to_str()).unwrap();
 
         assert_eq!(derive_label_from_cwd(Path::new(&root)), label);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deleted_cwd_marker_is_not_part_of_the_label() {
+        let root = temp_test_dir("label-deleted");
+        let checkout = root.join("leaked-worktree");
+        std::fs::create_dir_all(&checkout).unwrap();
+
+        // Positive control: while the directory exists its label is unchanged.
+        assert_eq!(fallback_label_from_cwd(&checkout), "leaked-worktree");
+
+        // Linux decorates /proc/<pid>/cwd with " (deleted)" once the directory
+        // the process sits in has been unlinked. The label must not repeat it.
+        let decorated = PathBuf::from(format!("{} (deleted)", checkout.display()));
+        std::fs::remove_dir_all(&checkout).unwrap();
+        assert_eq!(fallback_label_from_cwd(&decorated), "leaked-worktree");
+
+        // A real directory may legitimately be named with the literal suffix.
+        let literal = root.join("literal (deleted)");
+        std::fs::create_dir_all(&literal).unwrap();
+        assert_eq!(fallback_label_from_cwd(&literal), "literal (deleted)");
 
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -765,3 +765,115 @@ fn tab_management_commands_work() {
 
     cleanup_spawned_herdr(herdr, base);
 }
+
+/// A worktree workspace whose checkout has been removed still exists as a
+/// record. Readers must find that state in a FIELD, and a label must not
+/// repeat the kernel's deleted-path decoration.
+#[test]
+fn missing_worktree_checkout_is_a_printable_field_not_a_label_suffix() {
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let socket_path = runtime_dir.join("herdr.sock");
+    let repo = base.join("repo");
+    let kept_checkout = base.join("kept-checkout");
+    let leaked_checkout = base.join("leaked-checkout");
+    create_committed_repo(&repo);
+
+    let herdr = spawn_herdr(&config_home, &runtime_dir, &socket_path);
+    wait_for_socket(&socket_path, Duration::from_secs(5));
+
+    let mut labels = std::collections::HashMap::new();
+    for (branch, checkout) in [
+        ("worktree/kept", &kept_checkout),
+        ("worktree/leaked", &leaked_checkout),
+    ] {
+        let created = run_cli_json(
+            &socket_path,
+            &[
+                "worktree",
+                "create",
+                "--cwd",
+                repo.to_str().unwrap(),
+                "--branch",
+                branch,
+                "--path",
+                checkout.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert_eq!(created["result"]["type"], "worktree_created");
+        let label = created["result"]["workspace"]["label"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            !label.contains("deleted"),
+            "clean label before removal: {label}"
+        );
+        labels.insert(checkout.clone(), label);
+    }
+
+    // Remove the checkout while its pane's shell is still inside it, which is
+    // the shape that makes /proc/<pid>/cwd read back as "(deleted)".
+    std::fs::remove_dir_all(&leaked_checkout).unwrap();
+
+    let listed = run_cli_json(&socket_path, &["workspace", "list"]);
+    let workspaces = listed["result"]["workspaces"].as_array().unwrap();
+    for checkout in [&kept_checkout, &leaked_checkout] {
+        let path = checkout.to_string_lossy();
+        let workspace = workspaces
+            .iter()
+            .find(|workspace| {
+                workspace["worktree"]["checkout_path"].as_str() == Some(path.as_ref())
+            })
+            .unwrap_or_else(|| panic!("workspace record for {path} is missing from the list"));
+        let expected_label = labels.get(checkout).unwrap();
+        assert_eq!(
+            workspace["label"].as_str(),
+            Some(expected_label.as_str()),
+            "a label must not assert a record state after the checkout disappears"
+        );
+    }
+
+    let leaked = workspaces
+        .iter()
+        .find(|workspace| {
+            workspace["worktree"]["checkout_path"].as_str()
+                == Some(leaked_checkout.to_string_lossy().as_ref())
+        })
+        .unwrap();
+    assert_eq!(
+        leaked["worktree"]["checkout_state"], "checkout-missing",
+        "the missing checkout is a field a caller can key on"
+    );
+    let kept = workspaces
+        .iter()
+        .find(|workspace| {
+            workspace["worktree"]["checkout_path"].as_str()
+                == Some(kept_checkout.to_string_lossy().as_ref())
+        })
+        .unwrap();
+    assert_eq!(
+        kept["worktree"]["checkout_state"], "linked",
+        "positive control: a checkout that still exists reads linked"
+    );
+
+    // A label-only reader still finds the record whose checkout is missing, so
+    // a label grep cannot produce a false "the record is gone".
+    let listed_labels: Vec<&str> = workspaces
+        .iter()
+        .map(|workspace| workspace["label"].as_str().unwrap())
+        .collect();
+    let leaked_label = labels.get(&leaked_checkout).unwrap();
+    assert!(
+        listed_labels.iter().any(|label| *label == leaked_label),
+        "the missing-checkout record must still be findable by its label"
+    );
+    assert!(
+        !listed_labels.iter().any(|label| label.contains("deleted")),
+        "no rendering may put a record-state word into a label"
+    );
+
+    cleanup_spawned_herdr(herdr, base);
+}
