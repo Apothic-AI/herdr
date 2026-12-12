@@ -80,6 +80,88 @@ pub fn git_space_metadata(cwd: &Path) -> Option<GitSpaceMetadata> {
     Some(git_space_metadata_from_info(&info))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JjSpaceMetadata {
+    pub key: String,
+    pub repo_name: String,
+    pub repo_root: PathBuf,
+    pub checkout_path: PathBuf,
+    pub is_linked_worktree: bool,
+}
+
+/// JJ analogue of [`git_space_metadata`]: resolve the checkout containing
+/// `cwd` to a primary repo root and report whether it is a secondary
+/// workspace.
+///
+/// A primary checkout's `.jj/repo` is a directory. A secondary workspace's
+/// `.jj/repo` is a file holding a path (relative to the `.jj` directory)
+/// that resolves to the primary's `.jj/repo` directory. A dangling or empty
+/// pointer, or a target that is not a directory, yields `None`.
+pub fn jj_space_metadata(cwd: &Path) -> Option<JjSpaceMetadata> {
+    let checkout = jj_checkout_root(cwd)?;
+    let jj_dir = checkout.join(".jj");
+    let repo_pointer = jj_dir.join("repo");
+    let repo_dir = if repo_pointer.is_dir() {
+        canonicalize_best_effort_path(&repo_pointer)
+    } else if repo_pointer.is_file() {
+        let contents = std::fs::read_to_string(&repo_pointer).ok()?;
+        let target = contents.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let target_path = Path::new(target);
+        let resolved = if target_path.is_absolute() {
+            target_path.to_path_buf()
+        } else {
+            jj_dir.join(target_path)
+        };
+        let canonical = std::fs::canonicalize(&resolved).ok()?;
+        if !canonical.is_dir() {
+            return None;
+        }
+        canonical
+    } else {
+        return None;
+    };
+    // repo_dir is `<primary>/.jj/repo`; its grandparent is the primary checkout.
+    let repo_root = repo_dir.parent().and_then(|jj_dir| jj_dir.parent())?.to_path_buf();
+    let checkout_path = canonicalize_best_effort_path(&checkout);
+    let is_linked_worktree = checkout_path != repo_root;
+    // Share the grouping key with git worktrees of a colocated primary when
+    // one exists; a pure-JJ primary groups under its own repo directory.
+    let key = git_space_metadata(&repo_root)
+        .map(|git| git.key)
+        .unwrap_or_else(|| repo_dir.display().to_string());
+    let repo_name = repo_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("repo")
+        .to_string();
+    Some(JjSpaceMetadata {
+        key,
+        repo_name,
+        repo_root,
+        checkout_path,
+        is_linked_worktree,
+    })
+}
+
+fn jj_checkout_root(start: &Path) -> Option<PathBuf> {
+    let mut current = if start.is_dir() {
+        start.to_path_buf()
+    } else {
+        start.parent()?.to_path_buf()
+    };
+    loop {
+        if current.join(".jj").join("repo").exists() {
+            return Some(current);
+        }
+        if !current.pop() {
+            return None;
+        }
+    }
+}
+
 pub(crate) fn automatic_workspace_label(cwd: &Path, repo_root: &Path) -> String {
     repo_root
         .file_name()
@@ -865,5 +947,89 @@ mod tests {
         );
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn create_jj_primary_and_secondary(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = temp_test_dir(name);
+        let primary = base.join("primary");
+        let secondary = base.join("secondary");
+        std::fs::create_dir_all(primary.join(".jj/repo")).unwrap();
+        std::fs::create_dir_all(secondary.join(".jj")).unwrap();
+        // The pointer is relative to the secondary's `.jj` directory.
+        std::fs::write(secondary.join(".jj/repo"), "../../primary/.jj/repo\n").unwrap();
+        (base, primary, secondary)
+    }
+
+    #[test]
+    fn jj_primary_directory_is_unlinked_primary() {
+        let (base, primary, secondary) = create_jj_primary_and_secondary("jj-primary");
+        let primary_root = std::fs::canonicalize(&primary).unwrap();
+
+        let meta = jj_space_metadata(&primary).expect("primary JJ checkout");
+        assert!(!meta.is_linked_worktree);
+        assert_eq!(meta.repo_root, primary_root);
+        assert_eq!(meta.checkout_path, primary_root);
+        assert_eq!(meta.repo_name, "primary");
+        assert_eq!(
+            meta.key,
+            primary_root.join(".jj/repo").display().to_string()
+        );
+
+        let secondary_meta = jj_space_metadata(&secondary).expect("secondary JJ checkout");
+        assert!(secondary_meta.is_linked_worktree);
+        assert_eq!(secondary_meta.repo_root, primary_root);
+        assert_eq!(
+            secondary_meta.checkout_path,
+            std::fs::canonicalize(&secondary).unwrap()
+        );
+        assert_eq!(secondary_meta.key, meta.key);
+        assert_eq!(secondary_meta.repo_name, "primary");
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn jj_nested_subdir_resolves_to_its_checkout() {
+        let (base, _primary, secondary) = create_jj_primary_and_secondary("jj-nested");
+        let nested = secondary.join("deep/nested");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let meta = jj_space_metadata(&nested).expect("nested cwd inside JJ checkout");
+        assert!(meta.is_linked_worktree);
+        assert_eq!(
+            meta.checkout_path,
+            std::fs::canonicalize(&secondary).unwrap()
+        );
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn jj_non_jj_and_dangling_pointer_are_none() {
+        let plain = temp_test_dir("jj-plain");
+        let deep = plain.join("deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        assert_eq!(jj_space_metadata(&deep), None);
+        std::fs::remove_dir_all(&plain).unwrap();
+
+        let (base, _primary, secondary) = create_jj_primary_and_secondary("jj-dangling");
+        std::fs::write(secondary.join(".jj/repo"), "../../missing/.jj/repo\n").unwrap();
+        assert_eq!(jj_space_metadata(&secondary), None);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn jj_colocated_primary_shares_the_git_grouping_key() {
+        let (base, primary, secondary) = create_jj_primary_and_secondary("jj-colocated-key");
+        std::fs::create_dir_all(primary.join(".git/objects")).unwrap();
+        std::fs::write(primary.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let git_key = git_space_metadata(&primary).unwrap().key;
+
+        assert_eq!(jj_space_metadata(&primary).unwrap().key, git_key);
+        let secondary_meta = jj_space_metadata(&secondary).unwrap();
+        assert_eq!(secondary_meta.key, git_key);
+        assert!(secondary_meta.is_linked_worktree);
+
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

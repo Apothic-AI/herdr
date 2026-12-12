@@ -24,7 +24,8 @@ pub(crate) use self::{git::git_status_snapshot_for_cwd_with_demand, tab::MovedPa
 pub use self::{
     git::{
         derive_label_from_cwd, fallback_label_from_cwd, git_branch, git_space_metadata,
-        git_status_cache_key, GitSpaceMetadata, GitStatusCacheEntry, GitStatusRefreshDemand,
+        git_status_cache_key, jj_space_metadata, GitSpaceMetadata, GitStatusCacheEntry,
+        GitStatusRefreshDemand,
     },
     tab::{NewPane, Tab},
 };
@@ -71,6 +72,25 @@ pub(crate) fn discover_workspace_git_identity(
         .map(git_status_cache_key_for_space)
         .unwrap_or_else(|| cwd.to_path_buf());
     (space, auto_label, status_cache_key)
+}
+
+/// Synthesize tree-nesting membership for a workspace whose identity cwd is
+/// in a JJ checkout. A JJ secondary reports `WorktreeSpaceMembership` with
+/// `is_linked_worktree: true` under the primary's key; the primary itself
+/// reports an unlinked membership. `None` outside JJ repos. Git identity,
+/// auto-labels, and status caching are unaffected: JJ wins only for the
+/// membership record.
+pub(crate) fn jj_worktree_space_membership(
+    cwd: &std::path::Path,
+) -> Option<WorktreeSpaceMembership> {
+    let jj = jj_space_metadata(cwd)?;
+    Some(WorktreeSpaceMembership {
+        key: jj.key,
+        label: jj.repo_name,
+        repo_root: jj.repo_root,
+        checkout_path: jj.checkout_path,
+        is_linked_worktree: jj.is_linked_worktree,
+    })
 }
 
 impl WorkspaceGitStatusSnapshot {
@@ -259,7 +279,7 @@ impl Workspace {
             cached_git_branch: git_branch(&identity_cwd),
             cached_git_ahead_behind: None,
             cached_git_space,
-            worktree_space: None,
+            worktree_space: jj_worktree_space_membership(&identity_cwd),
             metadata_tokens: crate::metadata_tokens::MetadataTokens::default(),
             metadata_token_sequences: HashMap::new(),
             public_pane_numbers,
@@ -411,7 +431,7 @@ impl Workspace {
                 cached_git_branch: git_branch(&initial_cwd),
                 cached_git_ahead_behind: None,
                 cached_git_space,
-                worktree_space: None,
+                worktree_space: jj_worktree_space_membership(&initial_cwd),
                 metadata_tokens: crate::metadata_tokens::MetadataTokens::default(),
                 metadata_token_sequences: HashMap::new(),
                 public_pane_numbers,
@@ -1668,5 +1688,50 @@ mod tests {
         assert_eq!(ws.tabs[2].root_pane, moved_root);
         assert_eq!(ws.tabs[ws.active_tab].root_pane, active_root);
         ws.assert_invariants_for_test();
+    }
+
+    #[test]
+    fn jj_worktree_space_membership_synthesizes_for_jj_checkouts() {
+        let base = std::env::temp_dir().join(format!(
+            "herdr-workspace-jj-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let primary = base.join("primary");
+        let secondary = base.join("secondary");
+        std::fs::create_dir_all(primary.join(".jj/repo")).unwrap();
+        std::fs::create_dir_all(secondary.join(".jj")).unwrap();
+        std::fs::write(secondary.join(".jj/repo"), "../../primary/.jj/repo\n").unwrap();
+
+        let primary_membership =
+            jj_worktree_space_membership(&primary).expect("primary JJ membership");
+        assert!(!primary_membership.is_linked_worktree);
+        assert_eq!(
+            primary_membership.repo_root,
+            std::fs::canonicalize(&primary).unwrap()
+        );
+        assert_eq!(
+            primary_membership.checkout_path,
+            std::fs::canonicalize(&primary).unwrap()
+        );
+
+        let secondary_membership =
+            jj_worktree_space_membership(&secondary).expect("secondary JJ membership");
+        assert!(secondary_membership.is_linked_worktree);
+        assert_eq!(secondary_membership.key, primary_membership.key);
+        assert_eq!(secondary_membership.repo_root, primary_membership.repo_root);
+        assert_eq!(
+            secondary_membership.checkout_path,
+            std::fs::canonicalize(&secondary).unwrap()
+        );
+
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(jj_worktree_space_membership(&plain), None);
+
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

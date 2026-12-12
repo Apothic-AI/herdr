@@ -613,3 +613,38 @@ append an entry after landing a change. A few lines per entry, not an essay.
   label, and no printed field distinguishes that live record from an absent workspace. Any fleet
   reader that keys on labels repeats the misread, and a cleanup loop that skips such a record never
   sees its count fall.
+
+## 2026-12-12 — JJ workspaces tree-nest via synthesized membership (swarm-eu5is)
+
+- **Problem:** JJ worker workspaces carry no `.git` and never received a
+  `WorktreeSpaceMembership`, so they rendered flat in the sidebar while git
+  worktrees nest. Only worktree create/open set membership, and the plugin API
+  cannot set it (FT-46 assumed a plugin could; measured: it cannot), so no
+  plugin can fake the tree.
+- **Change:** fork-side JJ detection (`jj_space_metadata` in
+  `workspace/git/discovery.rs`): walk ancestors for `.jj/repo` (directory =
+  primary; file = pointer relative to the `.jj` dir, canonicalized). The
+  grouping key is the primary's git common-dir key when the primary is
+  colocated, else the canonical JJ repo dir, so JJ and git checkouts of one
+  repo share a group. Constructors (`new_with_tab`, `from_existing_pane`)
+  synthesize membership from JJ discovery (JJ wins for the membership record
+  only; cached git space, auto-label, and status are unchanged), so plain
+  workspace creation in a JJ checkout nests with no further calls. Restore
+  keeps a persisted membership when it still matches live JJ discovery (JJ
+  discovery is authoritative when the checkout is a live JJ checkout) and
+  synthesizes one when the persisted record has none, so existing JJ
+  workspaces nest after a restart without recreation. No schema change.
+- **Why this approach / why route A over route B (colocate):** enabling
+  `git.colocate` would make new JJ workspaces create a git worktree, but it
+  changes the JJ workflow, does nothing for the existing non-colocated fleet,
+  and plain workspace creation still would not set membership — it would also
+  need creation switched to worktree open. Route A handles the existing fleet
+  shape with no workflow change and reuses the existing tree rendering and
+  group-close. Rejected: a plugin-side fake (the plugin API cannot set
+  membership, so adopt-dont-build cannot cover tree nesting — the FT-46 note).
+- **Tested (degraded-local):** targeted `cargo test --bin herdr` suites for
+  discovery, workspace constructors, and `persist::restore`; exact commands
+  and counts are in the commit report. Scratch JJ repos lived under `/tmp`
+  only and were cleaned up.
+- **If reverted:** JJ workspaces render flat again and restore drops their
+  grouping; git worktree nesting is unaffected.

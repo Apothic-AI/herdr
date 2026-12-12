@@ -452,7 +452,10 @@ fn restore_workspace(
             cached_git_branch: None,
             cached_git_ahead_behind: None,
             cached_git_space: None,
-            worktree_space: snap.worktree_space.clone(),
+            worktree_space: restored_worktree_space(
+                snap.worktree_space.clone(),
+                &snap.identity_cwd,
+            ),
             metadata_tokens: crate::metadata_tokens::MetadataTokens::default(),
             metadata_token_sequences: HashMap::new(),
             public_pane_numbers,
@@ -505,10 +508,33 @@ fn unavailable_restored_terminal(
     terminal
 }
 
+/// Membership for a restored workspace: the persisted record when present,
+/// otherwise synthesized from live JJ discovery so pre-existing JJ
+/// workspaces nest after a restart without being recreated.
+pub(crate) fn restored_worktree_space(
+    space: Option<crate::workspace::WorktreeSpaceMembership>,
+    identity_cwd: &std::path::Path,
+) -> Option<crate::workspace::WorktreeSpaceMembership> {
+    space.or_else(|| crate::workspace::jj_worktree_space_membership(identity_cwd))
+}
+
 pub(crate) fn restored_worktree_space_membership(
     space: Option<crate::workspace::WorktreeSpaceMembership>,
 ) -> Option<crate::workspace::WorktreeSpaceMembership> {
     space.filter(|space| {
+        // When the checkout is a live JJ checkout, live JJ discovery is
+        // authoritative: the saved membership must still match it. This keeps
+        // a JJ membership that git discovery alone would reject (for example
+        // a JJ checkout nested inside an unrelated git repo) and rejects a
+        // stale JJ record instead of letting the git fallback keep it.
+        if let Some(current) = crate::workspace::jj_worktree_space_membership(&space.checkout_path)
+        {
+            return current.key == space.key
+                && current.repo_root == crate::worktree::canonical_or_original(&space.repo_root)
+                && current.checkout_path
+                    == crate::worktree::canonical_or_original(&space.checkout_path)
+                && current.is_linked_worktree == space.is_linked_worktree;
+        }
         crate::workspace::git_space_metadata(&space.checkout_path).is_none_or(|current| {
             // Discovery may find an ancestor repo, or fall back to a per-worktree
             // Git directory without objects when common-directory metadata is unreadable.
@@ -1294,6 +1320,96 @@ mod tests {
             restored_worktree_space_membership(Some(membership.clone())),
             Some(membership)
         );
+    }
+
+    #[test]
+    fn restored_jj_membership_matches_live_jj_discovery() {
+        // Primary JJ repo with no git; the secondary sits inside an unrelated
+        // git repo, so git discovery at the checkout would reject the saved
+        // membership while JJ discovery still matches it.
+        let base = std::env::temp_dir().join(format!(
+            "herdr-restored-jj-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let primary = base.join("primary");
+        let outer = base.join("outer");
+        let secondary = outer.join("secondary");
+        std::fs::create_dir_all(primary.join(".jj/repo")).unwrap();
+        std::fs::create_dir_all(outer.join(".git/objects")).unwrap();
+        std::fs::write(outer.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(secondary.join(".jj")).unwrap();
+        // The pointer is relative to the secondary's `.jj` directory.
+        std::fs::write(secondary.join(".jj/repo"), "../../../primary/.jj/repo\n").unwrap();
+
+        let membership = crate::workspace::jj_worktree_space_membership(&secondary)
+            .expect("synthesized JJ membership");
+        assert!(membership.is_linked_worktree);
+        // Positive control: git discovery alone at this checkout finds the
+        // outer repo, whose checkout is not the saved checkout.
+        let git_current = crate::workspace::git_space_metadata(&secondary).unwrap();
+        assert_eq!(
+            git_current.checkout_key,
+            std::fs::canonicalize(&outer).unwrap().display().to_string()
+        );
+
+        assert_eq!(
+            restored_worktree_space_membership(Some(membership.clone())),
+            Some(membership.clone())
+        );
+
+        // A record for a different JJ primary is not this checkout's JJ
+        // membership, and git discovery rejects it too.
+        let stale = crate::workspace::WorktreeSpaceMembership {
+            key: "some-other-jj-repo".into(),
+            ..membership.clone()
+        };
+        assert_eq!(restored_worktree_space_membership(Some(stale)), None);
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn restored_worktree_space_synthesizes_missing_jj_membership() {
+        let base = std::env::temp_dir().join(format!(
+            "herdr-restored-jj-synthesis-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let primary = base.join("primary");
+        let secondary = base.join("secondary");
+        std::fs::create_dir_all(primary.join(".jj/repo")).unwrap();
+        std::fs::create_dir_all(secondary.join(".jj")).unwrap();
+        std::fs::write(secondary.join(".jj/repo"), "../../primary/.jj/repo\n").unwrap();
+
+        let synthesized = restored_worktree_space(None, &secondary)
+            .expect("existing JJ workspace gains membership on restore");
+        assert!(synthesized.is_linked_worktree);
+        assert_eq!(
+            synthesized.repo_root,
+            std::fs::canonicalize(&primary).unwrap()
+        );
+
+        let saved = crate::workspace::WorktreeSpaceMembership {
+            key: "saved-key".into(),
+            label: "saved".into(),
+            repo_root: primary.clone(),
+            checkout_path: secondary.clone(),
+            is_linked_worktree: true,
+        };
+        assert_eq!(
+            restored_worktree_space(Some(saved.clone()), &secondary),
+            Some(saved)
+        );
+        assert_eq!(restored_worktree_space(None, &base), None);
+
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
