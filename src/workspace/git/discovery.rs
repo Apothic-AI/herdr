@@ -124,7 +124,10 @@ pub fn jj_space_metadata(cwd: &Path) -> Option<JjSpaceMetadata> {
         return None;
     };
     // repo_dir is `<primary>/.jj/repo`; its grandparent is the primary checkout.
-    let repo_root = repo_dir.parent().and_then(|jj_dir| jj_dir.parent())?.to_path_buf();
+    let repo_root = repo_dir
+        .parent()
+        .and_then(|jj_dir| jj_dir.parent())?
+        .to_path_buf();
     let checkout_path = canonicalize_best_effort_path(&checkout);
     let is_linked_worktree = checkout_path != repo_root;
     // Share the grouping key with git worktrees of a colocated primary when
