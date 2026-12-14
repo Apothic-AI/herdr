@@ -14,6 +14,57 @@ append an entry after landing a change. A few lines per entry, not an essay.
 
 ## Entries
 
+## 2026-12-14 — `agent prompt` accepts a currently externally reported agent (route B, swarm-3k7g.2)
+
+- **Problem:** an externally reported Starla lane (`starla-pilot-1`, pane `wCX:p8` on herdr 0.9.5)
+  reports itself with `pane report-agent` (display-only authority). Every prompt path refused it
+  pre-write: by name `resolve_agent_target` matched only herdr-assigned `agent_name`, so the
+  reported label was `agent_not_found`; by pane, `validate_agent_prompt` refused `agent_not_ready`
+  because `effective_known_agent()` is None (the label parses to no known Agent) and then required
+  `runtime_hosts_agent`, which needs that known Agent to match the foreground — a python wrapper /
+  starla child herdr does not identify. `agent explain` was likewise `agent_explain_unavailable`
+  (out of scope here).
+- **Change:** route B. `resolve_agent_target`'s name arm also matches `effective_agent_label`,
+  mirroring `resolve_terminal_target` (pane arm stays gated by `target_is_agent`; ambiguity stays
+  `single_terminal_match`). `validate_agent_prompt`: `expected_agent` is now `Option<Agent>`;
+  when it is None the reported path requires `self_reported_agent_active()` (a current program
+  status or custom unknown-label hook authority — not label presence alone, so a stale label on an
+  exited agent still refuses) and skips ONLY `runtime_hosts_agent`. Blocked, launch-pending,
+  runtime-exists, `validate_agent_input`, and `agent_info` Some are shared by both paths.
+  `ValidatedAgentPrompt.expected_agent` is `Option`; the GithubCopilot-focus and (Windows) Codex
+  submit special cases fire only on `Some`. Known-agent behavior is unchanged.
+- **Why route B over route A:** route A (an `Agent::Starla` detection variant + foreground
+  identification) was rejected by the leader: the reported label is `starla-pilot-1`, not a bare
+  label a new variant parses, and foreground identification of a wrapper/child process is fragile.
+  Route B is generic for every externally reported harness and mirrors the resolution
+  `resolve_terminal_target` already had. The `swarm-72vu` invariant is preserved: every refusal
+  stays inside `validate_agent_prompt`, before any write, with the same codes;
+  `test/verify-agent-not-ready-prewrite.sh` is green on the new shape (7 emissions, all audited).
+  `agent explain` is untouched: it has no known Agent to explain for a reported label, and no
+  prompt-path consumer depends on it.
+- **Tested (RED first, degraded-local):** tests-only run against unmodified source: 30 run / 24
+  passed / 6 failed (rc=100, 67s) — by-label resolve, duplicate-label ambiguity, prompt by name,
+  prompt by pane, AgentGet by label, and blocked-reported (which failed as `agent_not_found`
+  before reaching the blocked guard). After the change: `reported` filter 30/30; targeted batch
+  (unlabeled_shell, agent_prompt, agent_send_keys, terminal_target, a_prompt_into) 25/25;
+  `bash test/verify-agent-not-ready-prewrite.sh` rc=0. One pre-existing arm retargeted, not
+  weakened: `agent_prompt_sends_text_then_delays_enter` used `"opencode"` as its "wrong target",
+  but "opencode" is that fixture pane's own detected-agent label — it resolved only because the
+  old resolver ignored labels. The arm now uses a genuinely unknown name and still pins
+  `agent_not_found` + zero writes. Full suite: nextest 4255 run / 4255 passed / 0 failed /
+  17 skipped (42s), then `just maintenance-test`, `ui-hot-path-architecture-test`,
+  `integration-assets-test`, `docs-contract-test` all passed; clippy rc=0 (only pre-existing
+  warnings). Build: degraded-local (Fly builder suspended), toolchain 1.96.1 via
+  `env -u RUSTUP_TOOLCHAIN PATH=$HOME/.cargo/bin:$PATH`, `ZIG=.../zig/0.16.0/zig`.
+- **Not proven here:** the known-foreground-mismatch refusal at App level — the test-runtime seam
+  makes `runtime_hosts_agent` return true for any expected agent (no child pid), and no spawnable
+  foreground-job seam exists at this layer, so that branch is unchanged code without a new App
+  test. Live delivery on a respawned `starla-pilot-1` (prompt by name and by pane, exact sentinel)
+  is the leader's live-handoff verify, not this commit's.
+- **If reverted:** externally reported agents are unpromptable again — `agent_not_found` by name,
+  `agent_not_ready` by pane — and `agent prompt --wait` cannot poll them (its AgentGet preflight
+  resolves through the same resolver).
+
 ## 2026-12-04 — a key press is refused while no agent has taken the terminal (swarm-xg9u)
 
 - **Problem:** `agent prompt` learned to preflight the pty's line discipline (swarm-bykl, above);

@@ -184,24 +184,38 @@ impl App {
                 ),
             ));
         }
-        let Some(expected_agent) = terminal.effective_known_agent() else {
+        // Route B (swarm-3k7g.2): a currently externally reported agent has no
+        // known Agent (`effective_known_agent` is None) because its reported label
+        // (e.g. "starla-pilot-1") parses to no known variant and its foreground is
+        // a wrapper/child herdr does not identify. The reported path is chosen by
+        // `self_reported_agent_active()` — the pane currently claims itself through
+        // a program status or a custom (unknown-label) hook authority — not by
+        // label presence alone, so a stale label on an exited agent still refuses.
+        // Only the foreground-process check is skipped on this path, and only for
+        // `expected_agent == None`: every other guard below (blocked above,
+        // launch-pending, runtime exists, line discipline, named agent info) is
+        // shared, and all refusals stay pre-write (swarm-72vu).
+        let expected_agent = terminal.effective_known_agent();
+        if expected_agent.is_none() && !terminal.self_reported_agent_active() {
             return Err(agent_not_ready(id, &params.target));
-        };
+        }
         if terminal.managed_agent_launch_pending() {
             return Err(agent_not_ready(id, &params.target));
         }
         let Some(runtime) = self.lookup_runtime_sender(resolved.ws_idx, resolved.pane_id) else {
             return Err(agent_not_found(id, &params.target));
         };
-        if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
-            return Err(encode_error(
-                id,
-                "agent_not_ready",
-                format!(
-                    "agent {} is no longer the pane foreground process",
-                    params.target
-                ),
-            ));
+        if let Some(known_agent) = expected_agent {
+            if !super::super::agents::runtime_hosts_agent(runtime, known_agent) {
+                return Err(encode_error(
+                    id,
+                    "agent_not_ready",
+                    format!(
+                        "agent {} is no longer the pane foreground process",
+                        params.target
+                    ),
+                ));
+            }
         }
         // The check above proves an agent process holds the pane; it cannot tell whether
         // that process has taken the terminal. Until it has, the pty's line discipline
@@ -258,7 +272,7 @@ impl App {
             .and_then(|wait| wait.submission_deadline);
         #[cfg(not(windows))]
         let submit_deadline = None;
-        if expected_agent == crate::detect::Agent::GithubCopilot {
+        if expected_agent == Some(crate::detect::Agent::GithubCopilot) {
             // Copilot ignores synthetic Enter after focus loss until it receives focus gained.
             let focus = match crate::ghostty::encode_focus(crate::ghostty::FocusEvent::Gained) {
                 Ok(focus) => focus,
@@ -273,7 +287,7 @@ impl App {
         let (text, enter) =
             crate::app::api_helpers::encode_api_submission_parts(runtime, &params.text);
         #[cfg(windows)]
-        let text = if expected_agent == crate::detect::Agent::Codex {
+        let text = if expected_agent == Some(crate::detect::Agent::Codex) {
             let mut text = text;
             append_codex_paste_boundary(runtime, &mut text);
             text
@@ -484,7 +498,9 @@ struct ValidatedAgentPrompt {
     id: String,
     ws_idx: usize,
     pane_id: crate::layout::PaneId,
-    expected_agent: crate::detect::Agent,
+    /// `None` on the route B reported path (swarm-3k7g.2): no known Agent was
+    /// matched, so no known-agent submit special case applies.
+    expected_agent: Option<crate::detect::Agent>,
     agent: crate::api::schema::AgentInfo,
 }
 
@@ -712,11 +728,15 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
         assert!(raw_started.elapsed() >= AGENT_PROMPT_SUBMIT_DELAY);
 
+        // Route B (swarm-3k7g.2): the effective agent label now resolves as a
+        // target, so "opencode" — this pane's own detected-agent label — is a
+        // valid name for it, not a wrong target. A genuinely unknown name is
+        // the unresolvable case this arm pins.
         let rejected = run_deferred_agent_prompt(
             &mut app,
             "req-label",
             AgentPromptParams {
-                target: "opencode".into(),
+                target: "no-such-agent".into(),
                 text: "wrong target".into(),
                 wait: None,
             },
@@ -1002,5 +1022,233 @@ mod tests {
                 Some("shell-pane")
             );
         }
+    }
+
+    /// Put the fixture pane into the externally reported state route B accepts
+    /// (swarm-3k7g.2): a `pane report-agent` claim ("starla-pilot-1") that parses
+    /// to no known Agent, with no detected process and no assigned herdr name —
+    /// the shape measured live on herdr 0.9.5, where every prompt was refused.
+    fn report_external_agent(
+        app: &mut App,
+        terminal_id: &crate::terminal::TerminalId,
+        state: AgentState,
+    ) {
+        let terminal = app.state.terminals.get_mut(terminal_id).unwrap();
+        terminal.set_hook_authority(
+            "starla-pilot-1".into(),
+            "starla-pilot-1".into(),
+            state,
+            None,
+            Some(1),
+        );
+        assert_eq!(terminal.effective_agent_label(), Some("starla-pilot-1"));
+        assert_eq!(terminal.effective_known_agent(), None);
+        assert!(terminal.self_reported_agent_active());
+    }
+
+    fn first_pane_terminal_id(app: &App) -> (crate::layout::PaneId, crate::terminal::TerminalId) {
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        (pane_id, terminal_id)
+    }
+
+    #[tokio::test]
+    async fn agent_prompt_accepts_externally_reported_agent_by_name() {
+        let mut app = app_with_agent();
+        let (pane_id, terminal_id) = first_pane_terminal_id(&app);
+        report_external_agent(&mut app, &terminal_id, AgentState::Idle);
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let response = run_deferred_agent_prompt(
+            &mut app,
+            "req",
+            AgentPromptParams {
+                target: "starla-pilot-1".into(),
+                text: "A != B".into(),
+                wait: None,
+            },
+        );
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::AgentPrompted { agent, .. } = success.result else {
+            panic!("an externally reported agent must accept a prompt by its reported label: {response}");
+        };
+        assert_eq!(agent.agent.as_deref(), Some("starla-pilot-1"));
+        assert_eq!(agent.name, None, "no herdr-assigned name is involved");
+        let first = rx.try_recv().unwrap();
+        assert!(
+            String::from_utf8_lossy(&first).contains("A != B"),
+            "the prompt text must reach the pane: {first:?}"
+        );
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
+    }
+
+    #[tokio::test]
+    async fn agent_prompt_accepts_externally_reported_agent_by_pane() {
+        let mut app = app_with_agent();
+        let (pane_id, terminal_id) = first_pane_terminal_id(&app);
+        report_external_agent(&mut app, &terminal_id, AgentState::Idle);
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(pane_id, runtime);
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+
+        let response = run_deferred_agent_prompt(
+            &mut app,
+            "req",
+            AgentPromptParams {
+                target: public_pane_id,
+                text: "A != B".into(),
+                wait: None,
+            },
+        );
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert!(
+            matches!(success.result, ResponseResult::AgentPrompted { .. }),
+            "an externally reported agent must accept a prompt by pane: {response}"
+        );
+        let first = rx.try_recv().unwrap();
+        assert!(
+            String::from_utf8_lossy(&first).contains("A != B"),
+            "the prompt text must reach the pane: {first:?}"
+        );
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
+    }
+
+    #[test]
+    fn agent_get_resolves_externally_reported_agent_by_label() {
+        // The `agent prompt --wait` path polls AgentGet before AgentPrompt
+        // (src/api/wait.rs), so the label must resolve here too.
+        let mut app = app_with_agent();
+        let (_pane_id, terminal_id) = first_pane_terminal_id(&app);
+        report_external_agent(&mut app, &terminal_id, AgentState::Idle);
+
+        let found = app.handle_agent_get(
+            "req".into(),
+            AgentTarget {
+                target: "starla-pilot-1".into(),
+            },
+        );
+        let success: SuccessResponse = serde_json::from_str(&found).unwrap_or_else(|_| {
+            panic!("AgentGet must resolve a currently reported label: {found}")
+        });
+        let ResponseResult::AgentInfo { agent } = success.result else {
+            panic!("expected agent info for the reported agent: {found}");
+        };
+        assert_eq!(agent.agent.as_deref(), Some("starla-pilot-1"));
+    }
+
+    #[tokio::test]
+    async fn agent_prompt_rejects_blocked_externally_reported_agent_without_writing() {
+        let mut app = app_with_agent();
+        let (pane_id, terminal_id) = first_pane_terminal_id(&app);
+        report_external_agent(&mut app, &terminal_id, AgentState::Blocked);
+        assert_eq!(app.state.terminals[&terminal_id].state, AgentState::Blocked);
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let response = run_deferred_agent_prompt(
+            &mut app,
+            "req",
+            AgentPromptParams {
+                target: "starla-pilot-1".into(),
+                text: "unrelated prompt".into(),
+                wait: None,
+            },
+        );
+        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(
+            error.error.code, "agent_blocked",
+            "a blocked reported agent keeps the blocked guard: {response}"
+        );
+        assert!(
+            tokio::time::timeout(
+                AGENT_PROMPT_SUBMIT_DELAY + Duration::from_millis(100),
+                rx.recv()
+            )
+            .await
+            .is_err(),
+            "a refused prompt must write nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_prompt_rejects_launch_pending_externally_reported_agent_without_writing() {
+        // Control: the pending refusal answers the same code before the fix (via
+        // the no-known-agent branch) as after it (via the pending branch). Its
+        // value is pinning that the reported path does not route around the
+        // managed-launch-pending guard.
+        let mut app = app_with_agent();
+        let (pane_id, terminal_id) = first_pane_terminal_id(&app);
+        let now = std::time::Instant::now();
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .begin_managed_agent(
+                "reviewer".into(),
+                Agent::Pi,
+                now,
+                Duration::from_secs(3),
+                Duration::from_secs(10),
+            );
+        report_external_agent(&mut app, &terminal_id, AgentState::Idle);
+        assert!(
+            app.state.terminals[&terminal_id].managed_agent_launch_pending(),
+            "the fixture must be launch-pending for this control to mean anything"
+        );
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(pane_id, runtime);
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+
+        let response = run_deferred_agent_prompt(
+            &mut app,
+            "req-pending",
+            AgentPromptParams {
+                target: public_pane_id,
+                text: "A != B".into(),
+                wait: None,
+            },
+        );
+        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "agent_not_ready");
+        assert!(
+            rx.try_recv().is_err(),
+            "a refused prompt must write nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_prompt_rejects_unlabeled_shell_pane_without_writing() {
+        let mut app = app_with_agent();
+        let (pane_id, terminal_id) = first_pane_terminal_id(&app);
+        assert_eq!(
+            app.state.terminals[&terminal_id].effective_agent_label(),
+            None,
+            "the fixture pane must start as an unlabeled shell"
+        );
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(pane_id, runtime);
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+
+        let response = run_deferred_agent_prompt(
+            &mut app,
+            "req",
+            AgentPromptParams {
+                target: public_pane_id,
+                text: "hello".into(),
+                wait: None,
+            },
+        );
+        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(
+            error.error.code, "agent_not_found",
+            "an unlabeled shell pane is not an agent and must not resolve: {response}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a refused prompt must write nothing"
+        );
     }
 }

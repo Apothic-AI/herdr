@@ -84,6 +84,12 @@ impl App {
             }
         }
 
+        // Route B (swarm-3k7g.2): match the effective agent label too, mirroring
+        // `resolve_terminal_target` above. A pane that reported itself via
+        // `pane report-agent` carries its harness's label here (e.g.
+        // "starla-pilot-1") with no herdr-assigned name and no known-Agent
+        // parse; matching only `agent_name` made such agents unreachable by
+        // name (agent_not_found) while terminal targeting found them.
         let name_matches: Vec<_> = self
             .terminal_targets()
             .into_iter()
@@ -91,7 +97,10 @@ impl App {
                 self.state
                     .terminals
                     .get(candidate.terminal_id.as_str())
-                    .is_some_and(|terminal| terminal.agent_name.as_deref() == Some(target))
+                    .is_some_and(|terminal| {
+                        terminal.agent_name.as_deref() == Some(target)
+                            || terminal.effective_agent_label() == Some(target)
+                    })
             })
             .collect();
         if let Some(resolved) = self.single_terminal_match(target, name_matches)? {
@@ -268,6 +277,89 @@ mod tests {
                     .collect::<Vec<_>>(),
             );
         }
+    }
+
+    fn app_with_one_pane() -> (App, crate::layout::PaneId, crate::terminal::TerminalId) {
+        let mut app = test_app();
+        app.state.workspaces = vec![crate::workspace::Workspace::test_new("reported")];
+        app.state.ensure_test_terminals();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        (app, pane_id, terminal_id)
+    }
+
+    /// An externally reported agent (route B, swarm-3k7g.2): a pane report-agent
+    /// claim whose label parses to no known Agent — no process detection and no
+    /// herdr-assigned name. This is the starla-pilot-1 shape measured live.
+    fn report_external_agent(
+        terminal: &mut crate::terminal::TerminalState,
+        label: &str,
+        state: crate::detect::AgentState,
+    ) {
+        terminal.set_hook_authority(label.into(), label.into(), state, None, Some(1));
+        assert_eq!(terminal.effective_agent_label(), Some(label));
+        assert_eq!(terminal.effective_known_agent(), None);
+        assert!(terminal.self_reported_agent_active());
+    }
+
+    #[test]
+    fn reported_agent_resolves_by_label_and_by_pane() {
+        let (mut app, pane_id, terminal_id) = app_with_one_pane();
+        report_external_agent(
+            app.state.terminals.get_mut(&terminal_id).unwrap(),
+            "starla-pilot-1",
+            crate::detect::AgentState::Idle,
+        );
+
+        let by_label = app.resolve_agent_target("starla-pilot-1").unwrap();
+        let public_pane = app.public_pane_id(0, pane_id).unwrap();
+        let by_pane = app.resolve_agent_target(&public_pane).unwrap();
+        assert_eq!(by_label, by_pane);
+        assert_eq!(by_label.terminal_id, terminal_id.to_string());
+    }
+
+    #[test]
+    fn reported_agent_label_is_ambiguous_when_two_panes_report_it() {
+        let mut app = test_app();
+        app.state = AppState::test_with_adversarial_identity_state();
+        let targets = app.terminal_targets();
+        assert!(targets.len() >= 2);
+        for target in &targets[..2] {
+            report_external_agent(
+                app.state
+                    .terminals
+                    .get_mut(target.terminal_id.as_str())
+                    .unwrap(),
+                "starla-pilot-1",
+                crate::detect::AgentState::Idle,
+            );
+        }
+        let Err(TerminalTargetError::Ambiguous { candidates, .. }) =
+            app.resolve_agent_target("starla-pilot-1")
+        else {
+            panic!("a duplicated reported label must stay ambiguous, like a duplicated name");
+        };
+        assert_eq!(candidates.len(), 2);
+    }
+
+    #[test]
+    fn unlabeled_shell_pane_does_not_resolve_as_agent() {
+        let (app, pane_id, terminal_id) = app_with_one_pane();
+        assert_eq!(
+            app.state.terminals[&terminal_id].effective_agent_label(),
+            None
+        );
+        assert!(matches!(
+            app.resolve_agent_target("starla-pilot-1"),
+            Err(TerminalTargetError::NotFound { .. })
+        ));
+        let public_pane = app.public_pane_id(0, pane_id).unwrap();
+        assert!(matches!(
+            app.resolve_agent_target(&public_pane),
+            Err(TerminalTargetError::NotFound { .. })
+        ));
     }
 
     #[test]
