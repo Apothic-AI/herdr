@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=pi
-// HERDR_INTEGRATION_VERSION=9
+// HERDR_INTEGRATION_VERSION=10
 // @ts-nocheck
 
 import net from "node:net";
@@ -112,6 +112,7 @@ function currentSessionRef(): Record<string, unknown> | undefined {
 }
 
 let verifiedReports: boolean | undefined;
+let warnedVerifiedRejection = false;
 
 async function requestValue(method: string, params: Record<string, unknown>): Promise<any> {
   if (!enabled()) return undefined;
@@ -147,17 +148,27 @@ async function reportSession(sessionStartSource?: string): Promise<void> {
 
   if (verifiedReports === undefined) {
     const pong = await requestValue("ping", {});
-    verifiedReports = pong?.result?.capabilities?.reporter_pid_session === true;
+    // Only an actual pong establishes support (including older pongs without
+    // capabilities). A lost or malformed reply stays unknown and is retried
+    // on the next session event, never downgraded to an unverified report.
+    if (pong?.result?.type !== "pong") return;
+    verifiedReports = pong.result.capabilities?.reporter_pid_session === true;
   }
-  if (verifiedReports && currentAgentSessionPath) {
+  if (verifiedReports) {
+    if (!currentAgentSessionPath) return;
     // A negotiated rejection never falls back to an unverified replacement.
-    await requestValue("pane.report_agent_session_verified", {
+    const response = await requestValue("pane.report_agent_session_verified", {
       pane_id: paneId,
       reporter_pid: process.pid,
       agent_session_path: currentAgentSessionPath,
       seq: nextReportSeq(),
       session_start_source: sessionStartSource,
     });
+    if (response?.error && !warnedVerifiedRejection) {
+      // Do not echo server text or session paths into the terminal/log.
+      console.warn("herdr: verified session report rejected; inspect herdr integration and foreground Pi identity");
+      warnedVerifiedRejection = true;
+    }
     return;
   }
   return sendRequest({

@@ -104,7 +104,7 @@ function captureConnectionEndpoint() {
   return () => connectedEndpoint;
 }
 
-async function startRecordingServer(name: string, reporterPidSession = false): Promise<unknown[]> {
+async function startRecordingServer(name: string, reporterPidSession = false, dropFirstPing = false, rejectVerified = false): Promise<unknown[]> {
   const recordingSocketPath = join(tmpdir(), `herdr-${name}-${process.pid}.sock`);
   socketPath = recordingSocketPath;
   await rm(recordingSocketPath, { force: true });
@@ -121,10 +121,18 @@ async function startRecordingServer(name: string, reporterPidSession = false): P
       }
       const request = JSON.parse(input.slice(0, newline));
       requests.push(request);
+      if (dropFirstPing && isRecord(request) && request.method === "ping") {
+        dropFirstPing = false;
+        socket.destroy();
+        return;
+      }
       const result = isRecord(request) && request.method === "ping"
         ? { type: "pong", capabilities: { reporter_pid_session: reporterPidSession } }
         : {};
-      socket.end(`${JSON.stringify({ id: isRecord(request) ? request.id : "test", result })}\n`);
+      const response = rejectVerified && isRecord(request) && request.method === "pane.report_agent_session_verified"
+        ? { error: { code: "reporter_not_verified", message: "private /tmp/session.jsonl" } }
+        : { result };
+      socket.end(`${JSON.stringify({ id: isRecord(request) ? request.id : "test", ...response })}\n`);
     });
   });
   server = recordingServer;
@@ -295,6 +303,67 @@ test("Pi negotiates reporter PID reports only when advertised", async () => {
   expect(requests.some((request) => isRecord(request) && request.method === "pane.report_agent_session")).toBe(false);
 });
 
+test("Pi retries capability negotiation after a failed ping without an unverified downgrade", async () => {
+  const requests = await startRecordingServer("pi-ping-retry", true, true);
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+  const ctx = { ...piContext(() => true), sessionManager: { getSessionFile: () => "/tmp/pi-retry.jsonl" } };
+  await handlers.get("session_start")?.({ reason: "startup" }, ctx);
+  expect(requests.filter((r) => isRecord(r) && r.method === "pane.report_agent_session")).toHaveLength(0);
+  await handlers.get("agent_start")?.({}, ctx);
+  await waitFor(() => requests.some((r) => isRecord(r) && r.method === "pane.report_agent_session_verified"));
+  expect(requests.filter((r) => isRecord(r) && r.method === "ping")).toHaveLength(2);
+  expect(requests.filter((r) => isRecord(r) && r.method === "pane.report_agent_session")).toHaveLength(0);
+});
+
+test("Pi does not downgrade an ID-only report on a verified-capable server", async () => {
+  const requests = await startRecordingServer("pi-id-only", true);
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+  await handlers.get("session_start")?.({ reason: "startup" }, {
+    ...piContext(() => true), sessionManager: { getSessionId: () => "pi-id-only" },
+  });
+  expect(requests.filter((r) => isRecord(r) && r.method === "ping")).toHaveLength(1);
+  expect(requests.some((r) => isRecord(r) && r.method === "pane.report_agent_session")).toBe(false);
+  expect(requests.some((r) => isRecord(r) && r.method === "pane.report_agent_session_verified")).toBe(false);
+});
+
+test("Pi caches an explicit unsupported capability and uses legacy reports", async () => {
+  const requests = await startRecordingServer("pi-legacy", false);
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+  const ctx = { ...piContext(() => true), sessionManager: { getSessionFile: () => "/tmp/pi-legacy.jsonl" } };
+  await handlers.get("session_start")?.({ reason: "startup" }, ctx);
+  handlers.get("agent_start")?.({}, ctx);
+  await waitFor(() => requests.filter((r) => isRecord(r) && r.method === "pane.report_agent_session").length === 2);
+  expect(requests.filter((r) => isRecord(r) && r.method === "ping")).toHaveLength(1);
+  expect(requests.some((r) => isRecord(r) && r.method === "pane.report_agent_session_verified")).toBe(false);
+});
+
+test("Pi warns safely on verified rejection without unverified fallback", async () => {
+  const requests = await startRecordingServer("pi-rejected", true, false, true);
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(" "));
+  try {
+    install(pi);
+    await handlers.get("session_start")?.({ reason: "startup" }, {
+      ...piContext(() => true), sessionManager: { getSessionFile: () => "/tmp/pi-secret.jsonl" },
+    });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("verified session report rejected");
+    expect(warnings[0]).not.toContain("/tmp/");
+    expect(requests.some((r) => isRecord(r) && r.method === "pane.report_agent_session")).toBe(false);
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
 test("Pi reports a Windows session path", async () => {
   const requests = await startRecordingServer("pi-windows-session-path");
   const { handlers, pi } = createExtensionHarness();
@@ -445,6 +514,10 @@ test("Pi waits for a replacement session report before publishing state", async 
       }
       const request = JSON.parse(input.slice(0, newline));
       requests.push(request);
+      if (isRecord(request) && request.method === "ping") {
+        socket.end('{"result":{"type":"pong"}}\n');
+        return;
+      }
       if (isRecord(request) && request.method === "pane.report_agent_session") {
         acknowledgeSessionReport = () => socket.end("{}\n");
         return;

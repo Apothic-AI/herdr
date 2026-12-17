@@ -14,6 +14,14 @@ append an entry after landing a change. A few lines per entry, not an essay.
 
 ## Entries
 
+## 2026-12-17 — retry Pi capability negotiation without downgrading (swarm-8bvkt)
+
+- **Problem:** a lost initial ping was cached as unsupported, so a verified-capable server could receive an unverified session report forever. Verified rejection was silent. This is a reproduced isolated failure, not a proven cause of the live wE:p1 incident.
+- **Change:** cache capability only after a valid pong; on transport/malformed response defer reporting and retry once per subsequent session event. A verified-capable server never gets a legacy session report, including for an ID-only reference. Log one generic rejection warning without server text or session paths; retain reporter PID verification and bump Pi integration version to 10.
+- **Why:** an unknown transport outcome is not explicit lack of support. Old servers returning pong without the capability retain legacy reporting; retrying per event is bounded and avoids a timer/retry loop. Rejected silent downgrade and logging arbitrary response text.
+- **Tested:** socket fixture red before fix for dropped ping and silent verified rejection; integration asset suite exercises retry, explicit unsupported, ID-only no downgrade, rejection privacy and no fallback, plus existing cases. No live relaunch or Rust build performed under the task gate.
+- **If reverted:** a transient negotiation failure again locks the process into legacy reporting, and verified refusals become silent.
+
 ## 2026-12-14 — `agent prompt` accepts a currently externally reported agent (route B, swarm-3k7g.2)
 
 - **Problem:** an externally reported Starla lane (`starla-pilot-1`, pane `wCX:p8` on herdr 0.9.5)
