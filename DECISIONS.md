@@ -707,3 +707,45 @@ append an entry after landing a change. A few lines per entry, not an essay.
   only and were cleaned up.
 - **If reverted:** JJ workspaces render flat again and restore drops their
   grouping; git worktree nesting is unaffected.
+
+## 2026-12-29 — a fresh published `idle` overrides a working claim (swarm-9skjt)
+
+- **Problem:** `agent_status` reported `working` for lanes that were doing nothing. On
+  Dec 29 the operator named two: the overlord (`wE:p1`) and the yellowstone leader
+  (`w17:pE0`), both sitting at an empty prompt while the herdr agent list and the
+  Behold roster read `working`. The screen was not the source: `herdr agent explain`
+  evaluated both panes as `idle` with no rule matched. The `working` came from the pi
+  integration's last report (`pane.report_agent`), which the hook authority treats as
+  authoritative and which has no expiry — a lane whose agent never settles keeps the last
+  report forever. The liveness snapshot could correct it and could not: this consumer
+  honoured only `stuck` and `dead`, so a published `idle` — the verdict the daemon
+  publishes for a lane whose session has made no progress — was dropped.
+- **Change:** `src/liveness.rs` gained a third verdict, `LaneVerdict::Idle`, produced by a
+  fresh entry whose published state is `idle` (the same freshness rule as `stuck` and
+  `dead`: its own `observedAt`, else the document's, no more than 90 s old).
+  `src/app/api_helpers.rs::pane_agent_status_with_liveness` maps that verdict to
+  `AgentStatus::Idle` **only when the screen or hook says `Working`**: a stale working
+  claim is what it corrects, and a blocked lane still reads blocked and a finished one
+  still reads done. No new enum variant reaches the wire (`AgentStatus::Idle` already
+  exists) and no field changed, so the frozen endpoint fixtures and digests are
+  untouched.
+- **Why this approach:** the design contract
+  (`/home/bitnom/.local/state/yellowstone/behold-liveness/design.md`) makes the Behold
+  daemon the single liveness derivation, and herdr consumes it — so the fix is the
+  consumption the contract already describes, not a second derivation here. The threshold
+  stays in the daemon (it owns `idle_after_s`), and herdr applies the published verdict
+  rather than re-deciding it, so the two sides cannot drift. Rejected: deriving
+  liveness in herdr from the session log (a second derivation is the defect being fixed);
+  a TTL on the hook report (the operator rejected TTLs for the agent registry: they turn
+  a one-off restart-shaped loss into a silent continuous one, and here they would make
+  the status flicker on a long tool call); overriding `blocked` with a published `idle`
+  (a blocked lane needs the operator, and the daemon publishes `idle` for every lane
+  whose screen does not claim work, blocked included).
+- **Tested:** `src/liveness.rs` — a fresh `idle` entry yields the idle verdict, a stale
+  one leaves the screen verdict in charge, and `working`/`unknown` still never override;
+  the previous "idle does not override" case is replaced by these two. `src/app/creation.rs`
+  — a fresh `idle` snapshot reports `AgentStatus::Idle` over a working pane, through both
+  `pane_metadata` and `agent_info`, with no stall flag.
+- **If reverted:** herdr keeps reporting `working` for any lane whose last pi report
+  said so, however long ago that was, and the daemon's published `idle` verdict is
+  dropped again.

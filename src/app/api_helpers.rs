@@ -124,7 +124,17 @@ pub(super) fn pane_agent_status_with_liveness(
             (crate::api::schema::AgentStatus::Stalled, seconds)
         }
         Some(crate::liveness::LaneVerdict::Dead) => (crate::api::schema::AgentStatus::Dead, None),
-        None => (pane_agent_status(state, seen), None),
+        // A published `idle` means the lane is alive and its session has made
+        // no progress past the daemon's idle window. It overrides a `working`
+        // claim — that stale claim is the thing the liveness snapshot exists
+        // to correct — and leaves every other screen verdict alone, so a
+        // blocked lane still reads blocked and a finished one still reads done.
+        Some(crate::liveness::LaneVerdict::Idle)
+            if state == crate::detect::AgentState::Working =>
+        {
+            (crate::api::schema::AgentStatus::Idle, None)
+        }
+        _ => (pane_agent_status(state, seen), None),
     }
 }
 

@@ -610,6 +610,25 @@ mod liveness_status_tests {
     }
 
     #[test]
+    fn fresh_idle_snapshot_reports_idle_over_a_working_claim() {
+        // The bead's shape (swarm-9skjt): the screen still claims working while the
+        // lane's session has made no progress for hours. The daemon measured it and
+        // published `idle`; the reported status must follow the measurement.
+        let (mut app, pane_id) = app_with_working_pi_pane();
+        let (lane, pane) = lane_and_pane(&app, pane_id);
+        install_snapshot(&mut app, &snapshot_json(&lane, &pane, "idle", 5));
+
+        assert_eq!(
+            pane_status(&app, pane_id),
+            (AgentStatus::Idle, None),
+            "a stale working claim must not survive a fresh idle verdict"
+        );
+        let agent = app.agent_info(0, pane_id).expect("agent info");
+        assert_eq!(agent.agent_status, AgentStatus::Idle);
+        assert_eq!(agent.stalled_seconds, None);
+    }
+
+    #[test]
     fn no_snapshot_at_all_keeps_todays_screen_derived_status() {
         let (mut app, pane_id) = app_with_working_pi_pane();
         app.state.liveness = crate::liveness::LivenessCache::new(

@@ -107,6 +107,9 @@ pub enum LaneVerdict {
     Stalled { seconds: Option<u64> },
     /// The lane's foreground process is gone.
     Dead,
+    /// Alive and not working: the daemon measured no session progress past its
+    /// idle window, so a `working` claim is stale.
+    Idle,
 }
 
 /// Parsed `liveness.json`.
@@ -183,7 +186,7 @@ impl LivenessSnapshot {
 
     /// Verdict for a pane, or `None` when the snapshot must not override the
     /// screen: no entry, a stale entry, no usable timestamp, or a state that is
-    /// not `stuck`/`dead`.
+    /// not `stuck`/`dead`/`idle`.
     pub fn verdict_for_pane(
         &self,
         lane_key: &str,
@@ -206,7 +209,12 @@ impl LivenessSnapshot {
                 seconds: lane.stalled_seconds(),
             }),
             LaneState::Dead => Some(LaneVerdict::Dead),
-            LaneState::Working | LaneState::Idle | LaneState::Unknown => None,
+            // The daemon publishes `idle` for a lane that is alive and not
+            // working. It reaches the screen verdict only when the screen
+            // claims work, so a lane that already reads idle, blocked or done
+            // is untouched by it.
+            LaneState::Idle => Some(LaneVerdict::Idle),
+            LaneState::Working | LaneState::Unknown => None,
         }
     }
 }
@@ -465,8 +473,8 @@ mod tests {
     }
 
     #[test]
-    fn working_and_idle_and_unknown_do_not_override_the_screen() {
-        for state in ["working", "idle", "unknown", "not-a-state"] {
+    fn working_and_unknown_do_not_override_the_screen() {
+        for state in ["working", "unknown", "not-a-state"] {
             let parsed = LivenessSnapshot::parse(
                 &stuck_snapshot(0).replace("\"stuck\"", &format!("\"{state}\"")),
             )
@@ -477,6 +485,27 @@ mod tests {
                 "state `{state}` must leave the screen verdict in charge"
             );
         }
+    }
+
+    #[test]
+    fn a_fresh_idle_entry_yields_an_idle_verdict() {
+        let json = snapshot("idle", 0, r#"{"pane":"w89:p1","pidAlive":true}"#);
+        let parsed = LivenessSnapshot::parse(&json).expect("snapshot parses");
+        assert_eq!(
+            parsed.verdict_for_pane("w89", "w89:p1", now(), DEFAULT_MAX_AGE),
+            Some(LaneVerdict::Idle)
+        );
+    }
+
+    #[test]
+    fn a_stale_idle_entry_leaves_the_screen_verdict_in_charge() {
+        let json = snapshot("idle", -600, r#"{"pane":"w89:p1","pidAlive":true}"#);
+        let parsed = LivenessSnapshot::parse(&json).expect("snapshot parses");
+        assert_eq!(
+            parsed.verdict_for_pane("w89", "w89:p1", now(), DEFAULT_MAX_AGE),
+            None,
+            "an old verdict must never freeze the reported status"
+        );
     }
 
     #[test]
