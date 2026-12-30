@@ -200,6 +200,15 @@ pub struct HeadlessServer {
     client_listener: LocalListener,
     client_socket_path: PathBuf,
     client_socket_identity: SocketFileIdentity,
+    /// A private directory this server owns, removed when the server is dropped.
+    ///
+    /// Production puts the client socket in the shared runtime directory, so this is None
+    /// there and nothing extra is removed on shutdown. The test harness puts the socket in
+    /// a scratch directory of its own, and a scratch directory nobody removes is a directory
+    /// nobody can reclaim: measured 2026-12-30 on vici, 7,456 of them sat in the system
+    /// temp dir, one per headless server the test suite built.
+    #[cfg(test)]
+    owned_client_socket_dir: Option<PathBuf>,
     clients: HashMap<u64, ClientConnection>,
     native_graphics: native_graphics::NativeGraphics,
     interactive_input_deadlines: HashMap<crate::layout::PaneId, Instant>,
@@ -357,6 +366,8 @@ impl HeadlessServer {
             client_listener: listener,
             client_socket_path: client_path,
             client_socket_identity,
+            #[cfg(test)]
+            owned_client_socket_dir: None,
             clients: HashMap::new(),
             native_graphics: Default::default(),
             interactive_input_deadlines: HashMap::new(),
@@ -3408,6 +3419,13 @@ impl Drop for HeadlessServer {
             .collect::<Vec<_>>();
         crate::server::clipboard_image::remove_files(staged_files);
         let _ = self.cleanup_sockets();
+        // A scratch directory this server created goes with it. The socket inside was
+        // removed above; without this the directory stayed in the system temp dir for
+        // ever, which is how 7,456 of them got there.
+        #[cfg(test)]
+        if let Some(dir) = self.owned_client_socket_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 

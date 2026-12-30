@@ -107,6 +107,7 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         client_listener: listener,
         client_socket_path: socket_path,
         client_socket_identity,
+        owned_client_socket_dir: Some(dir),
         clients: HashMap::new(),
         native_graphics: Default::default(),
         interactive_input_deadlines: HashMap::new(),
@@ -140,6 +141,35 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         server_event_rx,
         server_event_tx,
     }
+}
+
+/// The scratch directory this harness creates for the client socket must go away with the
+/// server that created it.
+///
+/// Before this, `test_headless_server_with_event_hub` made a `hh-<pid>-<nanos>` directory
+/// in the system temp dir and nothing ever removed it: the socket inside was unlinked when
+/// the server dropped, and the empty directory stayed. Measured 2026-12-30 on vici: 7,456
+/// such directories, the oldest from 2026-11-05, every one of them an inode the filesystem
+/// had to keep. The filesystem said nothing about it, because a directory nobody names is a
+/// directory nobody can reclaim.
+#[test]
+fn the_test_server_removes_the_scratch_directory_it_created() {
+    let server = test_headless_server();
+    let dir = server
+        .owned_client_socket_dir
+        .clone()
+        .expect("the test server owns a scratch directory");
+    assert!(
+        dir.is_dir(),
+        "the scratch directory is gone while the server that created it is still alive: {}",
+        dir.display()
+    );
+    drop(server);
+    assert!(
+        !dir.exists(),
+        "the scratch directory survived the server that created it: {}",
+        dir.display()
+    );
 }
 
 fn shutdown_test_runtimes(server: &mut HeadlessServer) {
